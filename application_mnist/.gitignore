@@ -8,3 +8,4 @@ __pycache__/
 eda/application_mnist
 decision_tree/outputs/
 revision/outputs/
+experiments/revision_generalization/outputs/
