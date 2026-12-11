@@ -1,4 +1,4 @@
-import type { Atlas, Example, Family, Mistake, Model, RunList } from './types';
+import type { Atlas, ConceptAtlas, Example, Family, Mistake, Model, RunList } from './types';
 
 async function get<T>(path: string, params: Record<string, string | number> = {}): Promise<T> {
   const query = new URLSearchParams(Object.entries(params).map(([k, v]) => [k, String(v)]));
@@ -16,7 +16,7 @@ export const api = {
   models: (run: string) => get<{ models: Model[] }>('models', { run }),
   mistakes: (run: string, model_id: string) => get<{ mistakes: Mistake[] }>('mistakes', { run, model_id }),
   example: (run: string, model_id: string, mistake_index: number) => get<Example>('example', { run, model_id, mistake_index }),
-  atlas: (run: string, model_id: string, mistake_index: number) => get<Atlas>('atlas', { run, model_id, mistake_index }),
+  atlas: (run: string, model_id: string, mistake_index: number) => get<Atlas | ConceptAtlas>('atlas', { run, model_id, mistake_index }),
   family: (run: string, model_id: string, mistake_index: number, candidate_index: number, sample_seed = 0) =>
     get<Family>('family', { run, model_id, mistake_index, candidate_index, sample_seed }),
   exportRevision: (run: string, model_id: string, mistake_index: number, candidate_index: number) =>

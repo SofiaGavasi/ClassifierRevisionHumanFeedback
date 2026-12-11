@@ -99,7 +99,7 @@ class BooleanDNF:
         return {
             "schema_version": 1,
             "representation": "dnf",
-            "semantics": "disjunction of conjunctions; literal value true means ink is ON",
+            "semantics": "disjunction of conjunctions; literal value true means the named Boolean feature is active",
             "feature_names": list(self.feature_names),
             "used_feature_indices": list(self.used_indices),
             "terms": [

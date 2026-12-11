@@ -153,12 +153,15 @@ def save_model_bundle(
     import joblib
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    from application_mnist.data.pipeline import save_prepared
+    save_prepared(data, out / "data.npz")
     model_path = out / "decision_tree.joblib"
     joblib.dump(model, model_path)
     summary = {
         "settings": asdict(settings),
         "task": data["metadata"].get("task_name", "unknown"),
         "encoding": data["metadata"].get("feature_spec", {}),
+        "representation": data["metadata"].get("representation", {"mode": "pixels"}),
         "feature_names": [str(x) for x in data["feature_names"]],
         "train_metrics": split_metrics(model, data, "train"),
         "validation_metrics": split_metrics(model, data, "val"),

@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from application_mnist.data.features import FeatureSpec
-from application_mnist.data.pipeline import prepare_dataset
+from application_mnist.data.pipeline import prepare_dataset, save_prepared
 from application_mnist.decision_tree.training import TreeSettings, fit_tree
 from application_mnist.decision_tree.boolean_formula import tree_to_dnf, assert_equivalent
 from application_mnist.revision.reasons import min_disagreement_reasons
@@ -151,6 +151,7 @@ def run_experiments(
     evaluation_splits=('train', 'val', 'test'),
     max_models=8, max_reasons=20, max_queries_per_model=400,
     max_sdd_elements=150000,
+    representation="pixels", concept_settings=None, concept_dictionary=None,
 ):
     """Run all configurations; save CSVs after each tree.
 
@@ -185,6 +186,10 @@ def run_experiments(
         'evaluation_splits': list(evaluation_splits), 'max_models': max_models,
         'max_reasons': max_reasons, 'max_queries_per_model': max_queries_per_model,
         'max_sdd_elements': max_sdd_elements,
+        'representation': representation,
+        'concept_settings': concept_settings,
+        'concept_dictionary': str(concept_dictionary) if concept_dictionary else None,
+        'prepared_directory': str((output_dir / 'prepared').resolve()) if representation != 'pixels' else None,
     }
     (output_dir / 'settings.json').write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
     save_tables(output_dir, model_rows, mistake_rows, revision_rows)
@@ -198,6 +203,12 @@ def run_experiments(
                     train_limit=train_limit, test_limit=test_limit,
                     val_fraction=val_fraction, seed=seed,
                 )
+                if representation != 'pixels':
+                    from application_mnist.data.representations import prepare_representation
+                    key = f'{task.name}_g{grid}_t{threshold:g}'
+                    data = prepare_representation(data, representation,
+                        output_dir / 'concept_patterns' / key, concept_settings, concept_dictionary)
+                    save_prepared(data, output_dir / 'prepared' / f'{key}_{representation}.npz')
                 for tree_index, tree_config in enumerate(trees):
                     name = tree_config.get('name', f'tree_{tree_index}')
                     model_id = f'{task.name}_g{grid}_t{threshold:g}_{name}_{tree_index}_s{seed}'

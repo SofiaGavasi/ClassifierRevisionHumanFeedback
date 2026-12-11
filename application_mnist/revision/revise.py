@@ -79,7 +79,7 @@ def compare_predictions(bdd, original_root, revised_root, X, y= None) :
     return result
 
 
-def export_revision(bdd, outcome, path, feature_names):
+def export_revision(bdd, outcome, path, feature_names, data=None):
     file = Path(path)
     file.parent.mkdir(parents=True, exist_ok=True)
     if outcome.old_root not in bdd._source_dnfs:
@@ -93,6 +93,8 @@ def export_revision(bdd, outcome, path, feature_names):
         'weakened_reason': [[int(i), bool(v)] for i, v in outcome.weakened_reason],
         'removed_literals': [[int(i), bool(v)] for i, v in outcome.removed_literals],
     }
+    if data is not None:
+        payload['feature_metadata'] = {key: data['metadata'][key] for key in ('feature_spec', 'representation') if key in data['metadata']}
     file.write_text(json.dumps(payload, indent=2) + '\n', encoding='utf-8')
     return file
 

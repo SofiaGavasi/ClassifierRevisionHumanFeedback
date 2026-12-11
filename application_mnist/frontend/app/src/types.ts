@@ -1,14 +1,18 @@
-export type Literal = { index: number; row: number; col: number; requiresInk: boolean };
+export type Literal = { index: number; row?: number; col?: number; requiresInk: boolean; cells?: [number, boolean][]; name?: string };
+export type FeatureDefinition = { index: number; name: string; kind: 'pixel' | 'concept'; cells: [number, boolean][]; maxMismatches: number };
+export type ConceptEvidenceRow = FeatureDefinition & {targetSupport:number; otherSupport:number; positivePI:number; negativePI:number};
+export type ConceptEvidenceClass = {label:number; name:string; reasons:Literal[][]; featureRows:ConceptEvidenceRow[]; maps:Record<'all'|'active'|'inactive',number[]>; empiricalInk:number[]; discoveredUniqueSourceReasons:number};
+export type ConceptAtlas = { representation:string; grid:number; targetLabel:number; classes:ConceptEvidenceClass[]; featureRows:ConceptEvidenceRow[]; discoveredUniqueSourceReasons:number; caveat:string };
 export type Candidate = { index: number; source_count: number; source: Literal[]; kept: Literal[]; removed: Literal[] };
 export type RunList = { runs: string[]; location: string };
-export type Model = { id: string; task: string; grid: number; tree: string; valAccuracy: number; feedbackCount: number; scenario?: string | null; description?: string };
+export type Model = { id: string; task: string; grid: number; tree: string; valAccuracy: number; feedbackCount: number; representation?: string; scenario?: string | null; description?: string };
 export type Mistake = { index: number; candidateCount: number; complete: boolean; distance: number; actual: number; predicted: number };
 export type Example = {
   modelId: string; index: number; split: string; grid: number; threshold: number;
-  pixels: number[]; features: number[]; predicted: string; desired: string;
+  representation: string; definitions: FeatureDefinition[]; booleanPixels: number[]; pixels: number[]; features: number[]; predicted: string; desired: string;
   desiredBinary: number; distance: number; complete: boolean; scenario?: string | null; scenarioDetails?: {description?:string;warning?:string;train_digits?:number[];unseen_digits?:number[]}; candidates: Candidate[];
 };
-export type RealSample = { pixels: number[]; features: number[] };
+export type RealSample = { pixels: number[]; features: number[]; booleanPixels: number[] };
 export type Family = {
   candidateIndex: number; realOriginal: RealSample[]; realNewlyAllowed: RealSample[];
   realOriginalCount: number; realNewlyAllowedCount: number;

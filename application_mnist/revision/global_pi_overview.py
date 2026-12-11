@@ -180,7 +180,7 @@ def prepare_global_pi_overview(
     images = np.asarray(data[f'{split}_images'])
     names = tuple(map(str, data['feature_names']))
     grid = int(data['metadata']['feature_spec']['grid_size'])
-    if X.ndim != 2 or X.shape[1] != len(names) or len(names) != grid**2:
+    if X.ndim != 2 or X.shape[1] != len(names):
         raise ValueError('Expected a full regular Boolean feature grid')
     if images.shape != (len(X), 28, 28):
         raise ValueError('Expected one 28x28 image per Boolean feature row')
@@ -189,6 +189,18 @@ def prepare_global_pi_overview(
     if len(indices) == 0:
         raise ValueError(f'No images predicted as class {class_label} in {split}')
 
+    from .plotting import boolean_grids
+    avg_grid = boolean_grids(data, split)[indices].mean(axis=0)
+    if data['metadata'].get('representation', {}).get('mode', 'pixels') != 'pixels':
+        present, absent = np.zeros(len(names)), np.zeros(len(names))
+        for reason in pi_result.reasons:
+            for i, truth in reason:
+                (present if truth else absent)[i] += 1
+        denom = max(1, len(pi_result.reasons))
+        return dict(split=split, class_label=class_label, n_predicted_examples=len(indices),
+                    avg_28=images[indices].mean(axis=0), avg_grid=avg_grid, present_freq=present/denom,
+                    absent_freq=absent/denom, reasons=pi_result.reasons, pi_result=pi_result,
+                    grid=grid, concept_mode=True)
     present = np.zeros((grid, grid), dtype=float)
     absent = np.zeros((grid, grid), dtype=float)
     for reason in pi_result.reasons:
@@ -206,7 +218,7 @@ def prepare_global_pi_overview(
         'class_label': class_label,
         'n_predicted_examples': len(indices),
         'avg_28': images[indices].mean(axis=0),
-        'avg_grid': X[indices].mean(axis=0).reshape(grid, grid),
+        'avg_grid': avg_grid,
         'present_freq': present / denom,
         'absent_freq': absent / denom,
         'reasons': pi_result.reasons,
@@ -257,6 +269,42 @@ def _draw_literal_outlines(ax, grid, n_pixels, pos, neg,*, selected= None):
 
 
 def plot_global_pi_overview(summary, data, *,reason_index= None,figsize= (10, 10)):
+    if summary.get('concept_mode'):
+        from .plotting import plot_concept_rows, concept_definition
+        label = label_name(data, summary['class_label'])
+        if reason_index is not None:
+            if not 0 <= reason_index < len(summary['reasons']):
+                raise IndexError('Invalid reason index')
+            return plot_concept_rows(data, summary['avg_grid'],
+                                     [summary['reasons'][reason_index]],
+                                     title=f'Predicted {label} | PI {reason_index} | Class mean (not an instance)')
+        grid = summary['grid']
+        fig, axes = plt.subplots(1, 3, figsize=(13, 4))
+        axes[0].imshow(summary['avg_grid'], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+        axes[0].set_title(f'Predicted {label}: class mean')
+        axes[0].axis('off')
+        for ax, freq, title, cmap in (
+            (axes[1], summary['present_freq'], 'Active detector footprint', 'Blues'),
+            (axes[2], summary['absent_freq'], 'Inactive detector footprint', 'Oranges'),
+        ):
+            footprint = np.zeros((grid, grid))
+            for i, weight in enumerate(freq):
+                if weight:
+                    _, literals, _, _ = concept_definition(data, i)
+                    for cell, _ in literals:
+                        footprint.flat[cell] += weight
+            ax.imshow(summary['avg_grid'], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+            if footprint.max() > 0:
+                layer = np.ma.masked_where(footprint == 0, footprint)
+                im = ax.imshow(layer, cmap=cmap, alpha=.65, interpolation='nearest',
+                               extent=(-.5, grid-.5, grid-.5, -.5), vmin=0)
+                fig.colorbar(im, ax=ax, fraction=.046, pad=.04)
+            ax.set_title(title)
+            ax.axis('off')
+        status = 'complete' if summary['pi_result'].complete else 'partial'
+        fig.suptitle(f'{len(summary["reasons"])} PIs ({status}) | Sum of detector literal frequencies per cell, not pixel requirements')
+        fig.tight_layout()
+        return fig
     grid = int(summary['grid'])
     label = label_name(data, summary['class_label'])
     selected = None
@@ -264,25 +312,23 @@ def plot_global_pi_overview(summary, data, *,reason_index= None,figsize= (10, 10
         if not 0 <= reason_index < len(summary['reasons']):
             raise IndexError(f'Reason must be between 0 and {len(summary["reasons"])-1}')
         selected = summary['reasons'][reason_index]
-    fig, axes = plt.subplots(2, 2, figsize=figsize)
-    images = [(summary['avg_28'], 28, 255, '28x28'),
-              (summary['avg_grid'], grid, 1, f'{grid}x{grid}')]
-    for col, (img, resolution, vmax, title) in enumerate(images):
-        ax = axes[0, col]
-        ax.imshow(img, cmap='gray', vmin=0, vmax=vmax, interpolation='nearest')
-        _draw_literal_outlines(ax, grid, resolution, summary['present_freq'], summary['absent_freq'])
-        ax.set_title(f'Aggregate: {title} class mean')
+    fig, axes = plt.subplots(1, 2 if selected is not None else 3, figsize=figsize)
+    ax = axes[0]
+    ax.imshow(summary['avg_grid'], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+    _draw_literal_outlines(ax, grid, grid, summary['present_freq'], summary['absent_freq'])
+    ax.set_title(f'Aggregate: {grid}×{grid} Boolean class mean')
+    ax.axis('off')
+    if selected is not None:
+        ax = axes[1]
+        ax.imshow(summary['avg_grid'], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+        _draw_literal_outlines(ax, grid, grid, summary['present_freq'], summary['absent_freq'], selected=selected)
+        ax.set_title(f'Reason #{reason_index} ({len(selected)} literals)')
         ax.axis('off')
-        if selected is not None:
-            ax = axes[1, col]
-            ax.imshow(img, cmap='gray', vmin=0, vmax=vmax, interpolation='nearest')
-            _draw_literal_outlines(ax, grid, resolution, summary['present_freq'], summary['absent_freq'], selected=selected)
-            ax.set_title(f'Reason #{reason_index} ({len(selected)} literals): {title}')
-            ax.axis('off')
-    if selected is None:
+    else:
         for ax, value, title, cmap in (
-            (axes[1, 0], summary['present_freq'], 'Ink required across PIs', 'Blues'),
-            (axes[1, 1], summary['absent_freq'], 'No ink required across PIs', 'Oranges'), ):
+            (axes[1], summary['present_freq'], 'Ink required across PIs', 'Blues'),
+            (axes[2], summary['absent_freq'], 'No ink required across PIs', 'Oranges'),
+        ):
             im = ax.imshow(value, cmap=cmap, vmin=0, vmax=1, interpolation='nearest')
             ax.set_title(title)
             ax.set_xticks(range(grid)); ax.set_yticks(range(grid))
@@ -309,6 +355,8 @@ def plot_single_global_pi_reason(
     reason_index,
     figsize=(10, 5),
 ):
+    if summary.get("concept_mode"):
+        return plot_global_pi_overview(summary, data, reason_index=reason_index, figsize=figsize)
     grid = int(summary["grid"])
     reasons = summary["reasons"]
 
@@ -318,33 +366,11 @@ def plot_single_global_pi_reason(
     selected = reasons[reason_index]
     label = label_name(data, summary["class_label"])
 
-    fig, axes = plt.subplots(1, 2, figsize=figsize)
-
-    images = [
-        (summary["avg_28"], 28, 255, "Original 28×28"),
-        (summary["avg_grid"], grid, 1, f"Boolean {grid}×{grid}"),
-    ]
-
-    for ax, (img, resolution, vmax, title) in zip(axes, images):
-        ax.imshow(
-            img,
-            cmap="gray",
-            vmin=0,
-            vmax=vmax,
-            interpolation="nearest",
-        )
-
-        _draw_literal_outlines(
-            ax,
-            grid,
-            resolution,
-            summary["present_freq"],
-            summary["absent_freq"],
-            selected=selected,
-        )
-
-        ax.set_title(title)
-        ax.axis("off")
+    fig, ax = plt.subplots(figsize=(5, 5))
+    ax.imshow(summary['avg_grid'], cmap='gray', vmin=0, vmax=1, interpolation='nearest')
+    _draw_literal_outlines(ax, grid, grid, summary['present_freq'], summary['absent_freq'], selected=selected)
+    ax.set_title(f'Boolean {grid}×{grid} class mean')
+    ax.axis('off')
 
     fig.legend(
         handles=[

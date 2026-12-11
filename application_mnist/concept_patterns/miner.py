@@ -15,8 +15,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 import json
 import math
+import time
 
 import numpy as np
+from .search_strategies import select_frontier, region, jaccard, balanced
 
 
 @dataclass(frozen=True)
@@ -40,8 +42,32 @@ class PatternSettings:
     compactness_weight: float = 0.35
     exactness_weight: float = 0.20
     seed: int = 10
+    search_strategy: str = 'global_beam'
+    spatial_bins: int = 3
+    beam_jaccard: float = 0.65
+    max_activation_jaccard: float = 1.0
+    mismatch_fraction: float | None = None
+    min_exact_support: float = 0.0
+    restarts: int = 8
+    restart_width: int = 8
+    spatial_selection: bool = False
+
+    def mismatch_budget(self, size):
+        if self.mismatch_fraction is None:
+            return self.max_mismatches
+        return min(self.max_mismatches, math.floor(size * self.mismatch_fraction))
 
     def __post_init__(self):
+        if self.search_strategy not in ('global_beam', 'local_search', 'random_restart',
+                                        'spatial_beam', 'diversity_beam', 'hybrid_beam'):
+            raise ValueError('Unknown search strategy')
+        if self.spatial_bins < 1 or self.restarts < 1 or self.restart_width < 1:
+            raise ValueError('Search settings must be positive')
+        for value in (self.beam_jaccard, self.max_activation_jaccard, self.min_exact_support):
+            if not 0 <= value <= 1:
+                raise ValueError('Diversity/support settings must be in [0,1]')
+        if self.mismatch_fraction is not None and not 0 <= self.mismatch_fraction < 1:
+            raise ValueError('mismatch_fraction must be in [0,1)')
         if self.grid_size not in (4, 7, 14, 28):
             raise ValueError('grid_size must be 4, 7, 14, or 28')
         if self.connectivity not in (4, 8):
@@ -113,6 +139,9 @@ class MiningResult:
     search_complete: bool
     stopped_by_budget: bool
     truncated_by_beam: bool
+    evaluated_by_depth: dict = None
+    evaluated_by_region: dict = None
+    elapsed_seconds: float = 0.0
 
     def summary(self):
         return {
@@ -122,9 +151,14 @@ class MiningResult:
             'evaluated_candidates': self.evaluated_candidates,
             'frequent_candidates': self.frequent_candidates,
             'selected_patterns': len(self.patterns),
+            'stored_candidates': self.stored_candidates,
             'search_complete': self.search_complete,
             'stopped_by_budget': self.stopped_by_budget,
             'truncated_by_beam': self.truncated_by_beam,
+            'evaluated_by_depth': self.evaluated_by_depth,
+            'evaluated_by_region': self.evaluated_by_region,
+            'frontier_sizes': self.frontier_sizes,
+            'elapsed_seconds': self.elapsed_seconds,
         }
 
 
@@ -191,11 +225,11 @@ def transform(X, patterns, max_mismatches=0):
     X = np.asarray(X)
     if X.ndim != 2:
         raise ValueError('X must have shape (n, n_features)')
-    return np.column_stack([matches(X, p.literals, max_mismatches) for p in patterns]).astype(np.uint8) if patterns else np.zeros((len(X), 0), dtype=np.uint8)
+    return np.column_stack([matches(X, p.literals, max_mismatches.mismatch_budget(p.size) if isinstance(max_mismatches, PatternSettings) else max_mismatches) for p in patterns]).astype(np.uint8) if patterns else np.zeros((len(X), 0), dtype=np.uint8)
 
 
-def mine_patterns(X_target, X_other=None, settings=None, target_digit=None):
-    """Beam-limited frequent connected-subgraph mining, using only training data.
+def _mine_once(X_target, X_other=None, settings=None, target_digit=None, seed_cell=None):
+    """One bounded connected-pattern search, using only training data.
 
     An extension adds one neighboring literal. Each state stores per-image
     mismatch counts, so adding a literal is O(n) rather than rescanning the
@@ -220,6 +254,9 @@ def mine_patterns(X_target, X_other=None, settings=None, target_digit=None):
     truncated_beam = False
     stopped_budget = False
     frontier_sizes = []
+    rng = np.random.default_rng(settings.seed)
+    evaluated_by_depth = {}
+    evaluated_by_region = {}
 
     for depth in range(1, settings.max_literals + 1):
         next_frontier = []
@@ -232,11 +269,19 @@ def mine_patterns(X_target, X_other=None, settings=None, target_digit=None):
                     allowed.update(near[index])
                 allowed.difference_update(present)
             else:
-                allowed = set(range(settings.grid_size ** 2))
-            # Fixed deterministic enumeration; seed affects only notebook sampling.
-            for index in sorted(allowed):
+                allowed = {seed_cell} if seed_cell is not None else set(range(settings.grid_size ** 2))
+            # Baseline is deterministic; stochastic policies use the configured seed.
+            indices = sorted(allowed)
+            if settings.search_strategy in ('random_restart', 'hybrid_beam'):
+                rng.shuffle(indices)
+                if not key and settings.search_strategy == "random_restart":
+                    indices = indices[:settings.restart_width]
+            for index in indices:
                 # Seeds start with foreground ink, avoid trivial background-only patterns.
                 for value in ((1,) if not key else (1, 0)):
+                    # In local search each pattern belongs to its smallest ink cell.
+                    if seed_cell is not None and value == 1 and index < seed_cell:
+                        continue
                     if value == 0 and sum(v == 0 for _, v in key) >= settings.max_blank_literals:
                         continue
                     new_key = tuple(sorted(key + ((index, value),)))
@@ -248,16 +293,25 @@ def mine_patterns(X_target, X_other=None, settings=None, target_digit=None):
                     known.add(new_key)
                     evaluations += 1
                     next_t = mismatch_t + (target[:, index] != value)
-                    hits = int(np.count_nonzero(next_t <= settings.max_mismatches))
-                    if hits < min_count:
+                    evaluated_by_depth[depth] = evaluated_by_depth.get(depth, 0) + 1
+                    bucket = str(region(new_key, settings.grid_size, settings.spatial_bins))
+                    evaluated_by_region[bucket] = evaluated_by_region.get(bucket, 0) + 1
+                    # Relative budgets may grow. Prune only with a safe upper bound
+                    # on any descendant's activation, plus anti-monotone exact support.
+                    if np.count_nonzero(next_t <= settings.mismatch_budget(settings.max_literals)) < min_count:
                         continue
+                    s_exact = float(np.mean(next_t == 0))
+                    if s_exact < settings.min_exact_support:
+                        continue
+                    budget = settings.mismatch_budget(depth)
+                    hits = int(np.count_nonzero(next_t <= budget))
                     next_o = None if other is None else mismatch_o + (other[:, index] != value)
                     s_t = hits / n_target
-                    s_o = float(np.mean(next_o <= settings.max_mismatches)) if other is not None else 0.0
+                    s_o = float(np.mean(next_o <= budget)) if other is not None else 0.0
                     s_exact = float(np.mean(next_t == 0))
                     score = _score(settings, new_key, s_t, s_o, s_exact)
-                    frequent_count += 1
-                    if (depth >= settings.min_literals and
+                    frequent_count += int(hits >= min_count)
+                    if (hits >= min_count and depth >= settings.min_literals and
                             sum(v == 1 for _, v in new_key) >= settings.min_ink_literals and
                             (s_t - s_o) >= settings.min_contrast):
                         p = ConceptPattern(new_key, s_t, s_o, s_exact,
@@ -271,7 +325,7 @@ def mine_patterns(X_target, X_other=None, settings=None, target_digit=None):
                 break
         next_frontier.sort(key=lambda t: (-t[3], -len(t[0]), t[0]))
         if settings.beam_width is not None and len(next_frontier) > settings.beam_width:
-            next_frontier = next_frontier[:settings.beam_width]
+            next_frontier = select_frontier(next_frontier, settings, rng)
             truncated_beam = True
         frontier_sizes.append(len(next_frontier))
         frontier = next_frontier
@@ -281,22 +335,80 @@ def mine_patterns(X_target, X_other=None, settings=None, target_digit=None):
         if not frontier:
             break
 
-    frequent.sort(key=lambda p: (-p.score, -p.size, -p.target_support, p.literals))
-    selected = []
-    for item in frequent:
-        lit = set(item.literals)
-        if all((len(lit & set(chosen.literals)) / len(lit | set(chosen.literals))
-                <= settings.max_literal_jaccard) for chosen in selected):
-            selected.append(item)
-            if len(selected) == settings.max_patterns:
-                break
+    combined = target if other is None else np.concatenate((target, other))
+    selected = _select_patterns(frequent, combined, settings)
 
     return MiningResult(
         selected, settings, target_digit, len(target), 0 if other is None else len(other),
         evaluations, frequent_count, len(frequent), frontier_sizes,
         not stopped_budget and not truncated_beam,
-        stopped_budget, truncated_beam,
+        stopped_budget, truncated_beam, evaluated_by_depth, evaluated_by_region,
     )
+
+
+def _select_patterns(patterns, X, settings):
+    ranked = sorted(patterns, key=lambda p: (-p.score, -p.size, -p.target_support, p.literals))
+    if settings.spatial_selection:
+        ranked = [p for _, p in balanced([(p.literals, p) for p in ranked], settings)]
+    selected, active = [], []
+    for p in ranked:
+        if any(jaccard(p.literals, q.literals) > settings.max_literal_jaccard for q in selected):
+            continue
+        if settings.max_activation_jaccard < 1:
+            a = matches(X, p.literals, settings.mismatch_budget(p.size))
+            if any(np.count_nonzero(a & b) / max(1, np.count_nonzero(a | b))
+                   > settings.max_activation_jaccard for b in active):
+                continue
+            active.append(a)
+        selected.append(p)
+        if len(selected) == settings.max_patterns:
+            break
+    return selected
+
+
+def _mine(X_target, X_other=None, settings=None, target_digit=None):
+    settings = settings or PatternSettings()
+    if settings.search_strategy not in ('local_search', 'random_restart'):
+        return _mine_once(X_target, X_other, settings, target_digit)
+    from dataclasses import replace
+    local = settings.search_strategy == 'local_search'
+    count = min(settings.grid_size ** 2 if local else settings.restarts, settings.max_candidates)
+    seeds = np.linspace(0, settings.grid_size ** 2 - 1, count, dtype=int) if local else [None] * count
+    remaining = settings.max_candidates
+    runs = []
+    for i, cell in enumerate(seeds):
+        # Unused budget from a pruned local search is available to later starts.
+        budget = remaining // (count - i)
+        cfg = replace(settings, seed=settings.seed + i, max_candidates=budget,
+                      search_strategy='global_beam' if local else 'random_restart',
+                      beam_width=settings.beam_width if local else settings.restart_width)
+        result = _mine_once(X_target, X_other, cfg, target_digit, seed_cell=cell)
+        remaining -= result.evaluated_candidates
+        runs.append(result)
+    pool = {p.literals: p for run in runs for p in run.patterns}
+    X = np.asarray(X_target) if X_other is None else np.concatenate((X_target, X_other))
+    selected = _select_patterns(list(pool.values()), X, settings)
+    def totals(field):
+        result = {}
+        for run in runs:
+            for key, value in getattr(run, field).items():
+                result[key] = result.get(key, 0) + value
+        return result
+    # Local searches use independent candidate pools; merging selected lists is heuristic.
+    return MiningResult(selected, settings, target_digit, len(X_target),
+                        0 if X_other is None else len(X_other),
+                        sum(r.evaluated_candidates for r in runs),
+                        sum(r.frequent_candidates for r in runs), len(pool), [],
+                        False, any(r.stopped_by_budget for r in runs),
+                        any(r.truncated_by_beam for r in runs),
+                        totals('evaluated_by_depth'), totals('evaluated_by_region'))
+
+
+def mine_patterns(X_target, X_other=None, settings=None, target_digit=None):
+    start = time.perf_counter()
+    result = _mine(X_target, X_other, settings, target_digit)
+    result.elapsed_seconds = time.perf_counter() - start
+    return result
 
 
 def save_patterns(result, path):

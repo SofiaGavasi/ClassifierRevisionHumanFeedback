@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { ImageTile, OriginalImage, RuleGrid } from './ImageViews';
+import { ConceptReason, ConceptAtlasPanel, detectorValues } from './ConceptViews';
 import { AtlasPanel } from './AtlasPanel';
 import { encodeDrawnPixels, exportSelection, rankedCandidates } from './visual';
-import type { Atlas, Candidate, Example, Family, Mistake, Model, RunList } from './types';
+import type { Atlas, ConceptAtlas, Candidate, Example, Family, Mistake, Model, RunList } from './types';
 
 function ConditionLegend() {
   return <div className="legend">
@@ -16,13 +17,13 @@ function ConditionLegend() {
 
 function Gallery({ title, description, examples, grid, synthetic = false }: {
   title: string; description: string;
-  examples: { pixels?: number[]; features?: number[] }[];
+  examples: { pixels?: number[]; features?: number[]; booleanPixels?: number[] }[];
   grid: number; synthetic?: boolean;
 }) {
   return <section className="gallery">
     <div className="gallery-heading"><strong>{title}</strong><p className="muted">{description}</p></div>
     {examples.length ? <div className="thumb-row">
-      {examples.map((item, index) => <ImageTile key={index} grid={grid} pixels={item.pixels} features={item.features}
+      {examples.map((item, index) => <ImageTile key={index} grid={grid} pixels={item.booleanPixels ? undefined : item.pixels} features={item.booleanPixels ?? item.features}
         title={synthetic ? `Constructed ${index + 1}` : `Example ${index + 1}`}/>)}
     </div> : <p className="muted">No matching training images in this sample.</p>}
   </section>;
@@ -44,7 +45,7 @@ export default function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [showOnlyMatched, setShowOnlyMatched] = useState(true);
   const [family, setFamily] = useState<Family | null>(null);
-  const [atlas, setAtlas] = useState<Atlas | null>(null);
+  const [atlas, setAtlas] = useState<Atlas | ConceptAtlas | null>(null);
   const [sampleSeed, setSampleSeed] = useState(0);
   const [loading, setLoading] = useState('');
   const [error, setError] = useState('');
@@ -59,7 +60,7 @@ export default function App() {
     setExample(null); setAtlas(null); setMarked([]); setSketchPixels(null); setSelectedId(null); setFamily(null); setSampleSeed(0);
     if (!run) return;
     let active = true;
-    setLoading('Loading available models…'); setError('');
+    setLoading(run.startsWith('notebook--') ? 'Preparing saved tree and revision candidates…' : 'Loading available models…'); setError('');
     api.models(run).then(result => {
       if (!active) return;
       setModels(result.models);
@@ -118,14 +119,17 @@ export default function App() {
     return () => { active = false; };
   }, [run, modelId, example, selectedId, sampleSeed]);
 
-  const sketchFeatures = useMemo(() => example && sketchPixels ? encodeDrawnPixels(sketchPixels, example.grid, example.threshold) : example?.features ?? [], [example, sketchPixels]);
-  const sketchChanges = useMemo(() => example ? sketchFeatures.flatMap((v, i) => v !== example.features[i] ? [i] : []) : [], [example, sketchFeatures]);
+  const conceptMode = Boolean(example && example.representation !== 'pixels');
+  const sketchGrid = useMemo(() => example && sketchPixels ? encodeDrawnPixels(sketchPixels, example.grid, example.threshold) : example?.booleanPixels ?? [], [example, sketchPixels]);
+  const sketchFeatures = useMemo(() => example && conceptMode ? detectorValues(sketchGrid, example.definitions) : sketchGrid, [example, conceptMode, sketchGrid]);
+  const sketchChanges = useMemo(() => example ? sketchGrid.flatMap((v, i) => v !== example.booleanPixels[i] ? [i] : []) : [], [example, sketchGrid]);
   const activeMarks = intentMode === 'region' ? marked : sketchChanges;
-  const ranked = useMemo(() => rankedCandidates(example?.candidates ?? [], activeMarks), [example, activeMarks]);
-  const matchedCount = activeMarks.length ? ranked.filter(c => c.overlap > 0).length : ranked.length;
-  const visible = activeMarks.length && showOnlyMatched ? ranked.filter(c => c.overlap > 0) : ranked;
+  const changedFeatures = useMemo(() => example ? sketchFeatures.flatMap((v, i) => v !== example.features[i] ? [i] : []) : [], [example, sketchFeatures]);
+  const matchingMarks = intentMode === 'sketch' ? changedFeatures : activeMarks;
+  const ranked = useMemo(() => rankedCandidates(example?.candidates ?? [], matchingMarks, intentMode === 'sketch'), [example, matchingMarks, intentMode]);
+  const visible = matchingMarks.length && showOnlyMatched ? ranked.filter(c => c.overlap > 0) : ranked;
   const selected: Candidate | null = example?.candidates.find(c => c.index === selectedId) ?? null;
-  const selectedEvidence = atlas?.candidateEvidence.find(e => e.candidateIndex === selectedId);
+
 
   function updateSketch(index: number, mode: 'ink' | 'remove') {
     if (!example) return;
@@ -165,25 +169,26 @@ export default function App() {
 
   return <main className="app">
     <header className="workbench-header">
-    
+      <a href="/concepts">Concepts ↗</a>
     </header>
 
     <section className="panel">
       <h2>Model and feedback example</h2>
       <div className="selectors">
         <label> <select value={run} onChange={e => setRun(e.target.value)}>
-          {runs?.runs.map(item => <option key={item} value={item}>{item}</option>)}
+          {runs?.runs.map(item => <option key={item} value={item}>{item.startsWith("notebook--") ? `Notebook · ${item.slice(10)}` : item}</option>)}
         </select></label>
         <label> <select value={modelId} onChange={e => setModelId(e.target.value)} disabled={!models.length}>
-          {models.map(m => <option key={m.id} value={m.id}>{m.scenario ? `[${m.scenario}] ` : ''}{m.task} · {m.grid}×{m.grid} · {m.tree} · {m.feedbackCount} feedback images</option>)}
+          {models.map(m => <option key={m.id} value={m.id}>{m.scenario ? `[${m.scenario}] ` : ''}{m.task} · {m.representation ?? "pixels"} · {m.grid}×{m.grid} · {m.tree} · {m.feedbackCount} feedback images</option>)}
         </select></label>
         <label> <select value={mistakeId ?? ''} disabled={!mistakes.length} onChange={e => setMistakeId(Number(e.target.value))}>
           {mistakes.map(m => <option key={m.index} value={m.index}>#{m.index} · {m.candidateCount} revisions {m.complete ? '' : '· incomplete search'}</option>)}
         </select></label>
       </div>
-      {runs && !runs.runs.length && <p className="err">No saved experiment found in {runs.location}.</p>}
+      {runs && !runs.runs.length && <p className="err">No saved model or experiment found in {runs.location}.</p>}
       {loading && <p className="muted loading">{loading}</p>}
       {error && <p className="err" role="alert">{error}</p>}
+      {!loading && !error && modelId && !mistakes.length && <p className="muted">No feedback examples with revision candidates.</p>}
     </section>
 
     {example && <>
@@ -193,14 +198,16 @@ export default function App() {
         <p className="muted">{example.scenarioDetails.warning}</p>
         {example.scenarioDetails.train_digits && <p className="muted">Training digits: {example.scenarioDetails.train_digits.join(', ')} · Unseen: {example.scenarioDetails.unseen_digits?.join(', ')}</p>}
       </section>}
-      {atlas && <AtlasPanel atlas={atlas} desired={example.desired} onMarkCells={indices=>{
+      {atlas && "featureRows" in atlas && <ConceptAtlasPanel key={`${run}/${modelId}`} atlas={atlas}/>}
+      {atlas && !("featureRows" in atlas) && <AtlasPanel atlas={atlas} desired={example.desired} onMarkCells={indices=>{
         setIntentMode('region'); setMarked(indices); setShowOnlyMatched(true);
       }}/>}
       <section className="panel">
         <h2>Region you want the model to reconsider</h2>
         <div className="wide-two">
           <div className="image-workbench">
-            <OriginalImage pixels={intentMode === 'sketch' ? (sketchPixels ?? example.pixels) : example.pixels}
+            <ImageTile pixels={example.pixels} grid={example.grid} title="Original MNIST image"/>
+            <OriginalImage booleanPixels={intentMode === "region" ? example.booleanPixels : undefined} pixels={intentMode === 'sketch' ? (sketchPixels ?? example.pixels) : example.pixels}
               grid={example.grid} marked={activeMarks} blockers={selected?.removed ?? []}
               brush={intentMode === 'sketch' ? sketchBrush : brush}
               onMark={intentMode === 'region' ? updateMark : undefined}
@@ -224,8 +231,9 @@ export default function App() {
               <button className="ghost" onClick={() => setSketchPixels(null)} disabled={!sketchPixels}>Reset image</button>
             </div>}
             <p><strong>{activeMarks.length}</strong> Boolean cells {intentMode === 'region' ? 'marked' : 'changed by the sketch'}.</p>
-            {intentMode === 'sketch' && <div className="row"><ImageTile pixels={example.pixels} grid={example.grid} title="Original MNIST image"/><ImageTile grid={example.grid} features={sketchFeatures} title="Sketch after binarization"/></div>}
-            <p className="muted">The brush expresses a visual intention: the interface matches it to blocking conditions of existing reasons.</p>
+            {intentMode === 'sketch' && conceptMode && <p>{changedFeatures.length} feature activations changed.</p>}
+            {intentMode === 'sketch' && <div className="row"><ImageTile pixels={example.pixels} grid={example.grid} title="Original MNIST image"/><ImageTile grid={example.grid} features={sketchGrid} title="Sketch after binarization"/></div>}
+            <p className="muted">Region selection matches template cells. Sketch selection matches changed feature activations. Neither is a prediction of revision quality.</p>
             <p className="muted"></p>
             {!example.complete && <p className="notice"></p>}
           </div>
@@ -244,22 +252,22 @@ export default function App() {
             <strong>Revision {c.index}</strong>
             <span>{c.removed.length} blocking condition{c.removed.length !== 1 ? 's' : ''} removed</span>
             <span>{c.kept.length} remaining condition{c.kept.length !== 1 ? 's' : ''}</span>
-            {activeMarks.length > 0 && <span className={c.overlap ? 'ok' : 'muted'}>{c.overlap} marked condition{c.overlap !== 1 ? 's' : ''} matched</span>}
-            <span className="muted">{c.removed.map(l => `(${l.row},${l.col})`).join(' ')}</span>
+            {matchingMarks.length > 0 && <span className={c.overlap ? 'ok' : 'muted'}>{c.overlap} marked condition{c.overlap !== 1 ? 's' : ''} matched</span>}
+            <span className="muted">{c.removed.map(l => l.name ?? `(${l.row},${l.col})`).join(' ')}</span>
           </button>)}
         </div>
       </section>
 
       {selected && <section className="panel">
         <h2>Understand what revision {selected.index} means</h2>
-        <ConditionLegend/>
+        {conceptMode ? <p className="muted">Blue: template ink. Orange: template blank or removed detector outline. Dashed: required inactive. Inactive does not mean all template cells are blank.</p> : <ConditionLegend/>}
         <div className="rule-compare">
           <div><h3>Original desired-class reason</h3>
-            <RuleGrid grid={example.grid} terms={selected.source} removed={selected.removed}/>
+            {conceptMode ? <ConceptReason example={example} terms={selected.source} removed={selected.removed}/> : <RuleGrid grid={example.grid} terms={selected.source} removed={selected.removed}/>}
             
           </div>
           <div><h3>After minimal weakening</h3>
-            <RuleGrid grid={example.grid} terms={selected.kept}/>
+            {conceptMode ? <ConceptReason example={example} terms={selected.kept}/> : <RuleGrid grid={example.grid} terms={selected.kept}/>}
            
           </div>
         </div>
@@ -275,6 +283,7 @@ export default function App() {
               description={`${family.realNewlyAllowedCount} training images match the weakened reason but not the original`}
               examples={family.realNewlyAllowed}/>
           </div>
+          {conceptMode ? <p className="muted">Synthetic feature assignments are not shown: overlapping concepts may make them unrealizable as images.</p> : <>
           <div className="row between"><h3>More possible shapes: synthetic Boolean completions</h3>
           </div>
           
@@ -286,11 +295,11 @@ export default function App() {
               description=""
               examples={family.syntheticRelaxed.map(features => ({ features }))} synthetic/>
           </div>
-          
+          </>}
         </>}
         {selectedId !== family?.candidateIndex && <p className="muted">Loading rule-family examples…</p>}
         <div className="section-divider"/>
-       
+        <button onClick={downloadChoice}>Export selected revision</button>
       </section>}
     </>}
     

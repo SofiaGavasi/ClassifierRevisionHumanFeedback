@@ -49,6 +49,11 @@ def plot_confusion(model, data, split= "val"):
 
 def plot_used_regions(model, data):
     g = int(data["metadata"]["feature_spec"]["grid_size"])
+    if data['metadata'].get('representation', {}).get('mode', 'pixels') != 'pixels':
+        fig, ax = plt.subplots(figsize=(8, 4))
+        ax.bar(range(len(model.feature_importances_)), model.feature_importances_)
+        ax.set(xlabel='Feature index (zero-based)', ylabel='Importance')
+        return fig
     importance = model.feature_importances_.reshape(g, g)
     fig, ax = plt.subplots(figsize=(6, 5))
     im = ax.imshow(importance, cmap="viridis", interpolation="nearest")
@@ -91,6 +96,10 @@ def plot_example(model, data, *, split= "val", index= 0):
     names = [str(n) for n in data["feature_names"]]
     path = explain_tree_path(model, x[index], names)
     g = int(data["metadata"]["feature_spec"]["grid_size"])
+    if data['metadata'].get('representation', {}).get('mode', 'pixels') != 'pixels':
+        from application_mnist.revision.plotting import plot_concept_reason
+        term = [(s['feature_index'], s['value']) for s in path['splits']]
+        return plot_concept_reason(data, split, index, term, 'Tree path'), path
     bits = x[index].reshape(g, g)
     mask = np.zeros_like(bits, dtype=bool)
     for split_info in path["splits"]:

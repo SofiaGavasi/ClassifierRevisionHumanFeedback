@@ -127,10 +127,17 @@ def reconstruct(model_row, settings, raw):
         raise ValueError(f'Tree index {idx} beyond settings trees')
     conf = configs[idx]
     task = get_task(settings, model_row['task'])
-    data = prepare_dataset(raw, task=task,
-       features=FeatureSpec(grid_size=int(model_row['grid']), threshold=float(model_row['threshold'])),
-       train_limit=settings.get('train_limit'), test_limit=settings.get('test_limit'),
-       val_fraction=float(settings.get('val_fraction',0.2)), seed=int(settings['seed']))
+    mode = settings.get('representation', 'pixels')
+    if mode != 'pixels':
+        from application_mnist.data.pipeline import load_prepared
+        directory = Path(settings['prepared_directory'])
+        key = f"{task.name}_g{int(model_row['grid'])}_t{float(model_row['threshold']):g}_{mode}.npz"
+        data = load_prepared(directory / key)
+    else:
+        data = prepare_dataset(raw, task=task,
+           features=FeatureSpec(grid_size=int(model_row['grid']), threshold=float(model_row['threshold'])),
+           train_limit=settings.get('train_limit'), test_limit=settings.get('test_limit'),
+           val_fraction=float(settings.get('val_fraction',0.2)), seed=int(settings['seed']))
     tree = fit_tree(data, TreeSettings(
         max_depth=conf.get('max_depth'),
         min_samples_leaf=int(conf.get('min_samples_leaf',1)),

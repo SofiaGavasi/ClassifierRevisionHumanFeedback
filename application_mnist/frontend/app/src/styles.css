@@ -91,3 +91,15 @@ code { background:var(--bg); border:1px solid var(--border); padding:2px 6px; bo
 @media (max-width:750px) { .atlas-overviews {grid-template-columns:repeat(2,minmax(0,1fr));} }
 
 .atlas-focus-map {width:160px;flex:0 0 160px;}
+
+.concept-reason {display:flex;flex-wrap:wrap;gap:12px;}
+.concept-card {display:flex;flex-direction:column;gap:4px;width:145px;font-size:12px;}
+.concept-card svg {width:100%;aspect-ratio:1;}
+.concept-table {width:100%;border-collapse:collapse;font-size:13px;}
+.concept-table th,.concept-table td {padding:6px 10px;text-align:left;border-bottom:1px solid #ccc;}
+
+.pi-gallery {display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:10px;margin:12px 0;}
+.pi-tile {display:flex;flex-direction:column;align-items:center;gap:4px;padding:8px;font-size:12px;min-width:0;}
+.pi-tile svg {width:100%;max-width:112px;aspect-ratio:1;}
+.pi-tile.pi-selected {outline:2px solid #2684df;outline-offset:1px;}
+.pi-nav {display:flex;gap:12px;align-items:center;margin:10px 0 16px;}

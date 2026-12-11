@@ -73,3 +73,30 @@ def build_atlas(train, train_labels, target_label, feature_row, candidates,
         'clusters':clusters, 'candidateEvidence':candidate_evidence,
         'caveat':'PI frequencies describe DISTINCT SAVED source reasons for this model/target class, not all PIs. Class frequencies use labeled TRAIN images only. Incomplete searches/biased sampling can distort the map.'
     }
+
+
+def concept_evidence(definitions, X, y, grid, sources, label):
+    """One class, distinct saved source PIs; count each spatial cell once per PI."""
+    unique = sorted(set(tuple(sorted(term)) for term in sources), key=lambda t: (len(t), t))
+    n = grid * grid
+    maps = {key: np.zeros(n) for key in ('all', 'active', 'inactive')}
+    reasons = []
+    for term in unique:
+        cells = {'active': set(), 'inactive': set()}
+        for i, value in term:
+            if not 0 <= i < len(definitions):
+                raise ValueError('PI feature outside dictionary')
+            cells['active' if value else 'inactive'].update(c for c, _ in definitions[i]['cells'])
+        for key, indices in [('all', cells['active'] | cells['inactive']), *cells.items()]:
+            maps[key][list(indices)] += 1
+        reasons.append([{'index': i, 'requiresInk': v} for i, v in term])
+    rows = []
+    for f in definitions:
+        i = f['index']
+        rows.append({**f, 'targetSupport': float(X[y == label, i].mean()),
+                     'otherSupport': float(X[y != label, i].mean()),
+                     'positivePI': sum((i, True) in t for t in unique) / max(1, len(unique)),
+                     'negativePI': sum((i, False) in t for t in unique) / max(1, len(unique))})
+    return {'reasons': reasons, 'featureRows': rows,
+            'maps': {key: (values / max(1, len(unique))).tolist() for key, values in maps.items()},
+            'discoveredUniqueSourceReasons': len(unique)}

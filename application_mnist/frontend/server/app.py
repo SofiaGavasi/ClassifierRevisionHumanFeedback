@@ -17,19 +17,30 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from .logic import annotate, matches, parse_term, weaken, verify_candidate, choose_diverse, completions
-from .atlas import build_atlas
+from .atlas import build_atlas, concept_evidence
+from . import notebook_models
 
 ROOT = Path(__file__).resolve().parents[3]
 OUTPUTS = Path(os.environ.get('MNIST_REVISION_OUTPUTS',
     str(ROOT / 'application_mnist' / 'experiments' / 'revision_generalization' / 'outputs'))).resolve()
 
 app = FastAPI(title='MNIST visual reason revision', version='0.1.0')
+from .concepts import router as concepts_router
+app.include_router(concepts_router)
 # Local development only; frontend uses same-origin /api via Vite proxy.
 app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5174', 'http://127.0.0.1:5174'],
-                   allow_methods=['GET'], allow_headers=['*'])
+                   allow_methods=['GET', 'POST'], allow_headers=['*'])
 
 
 def run_dir(run):
+    if run.startswith(notebook_models.PREFIX):
+        try:
+            folder = notebook_models.cache_path(ROOT, OUTPUTS, run)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not all((folder / f).is_file() for f in notebook_models.FILES):
+            raise HTTPException(404, "Select the notebook model first")
+        return folder
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', run) or run in ('.', '..'):
         raise HTTPException(400, 'Invalid run name')
     folder = (OUTPUTS / run).resolve()
@@ -49,7 +60,8 @@ def table(run, filename):
 
 @lru_cache(maxsize=20)
 def settings(run):
-    return json.loads((run_dir(run) / 'settings.json').read_text(encoding='utf-8'))
+    cfg = json.loads((run_dir(run) / 'settings.json').read_text(encoding='utf-8'))
+    return cfg
 
 
 def model_row(run, model_id):
@@ -97,6 +109,17 @@ def prepared_data(run, model_id):
     if cfg.get('scenario_storage') == 'v1':
         from application_mnist.data.pipeline import load_prepared
         return load_prepared(run_dir(run) / 'assets' / model_id / 'data.npz')
+    mode = cfg.get('representation', 'pixels')
+    if mode != 'pixels':
+        from application_mnist.data.pipeline import load_prepared
+        key = f"{row['task']}_g{row['grid']}_t{float(row['threshold']):g}"
+        path = run_dir(run) / 'prepared' / f'{key}_{mode}.npz'
+        if not path.is_file():
+            raise ValueError(f'Saved concept dataset missing: {path}; rerun the experiment')
+        data = load_prepared(path)
+        if representation(data) != mode:
+            raise ValueError('Saved feature representation differs from experiment settings')
+        return data
     task = next((BinaryTask(**t) for t in cfg['tasks'] if BinaryTask(**t).name == row['task']), None)
     if task is None:
         raise ValueError('Task not found in settings.json')
@@ -152,12 +175,59 @@ def context(run, model_id, index):
         raise ValueError('Feedback image does not reproduce the saved experiment')
     candidates = candidate_rows(run, model_id, index)
     for candidate in candidates:
+        if any(not 0 <= i < len(x) for key in ('source', 'kept', 'removed') for i, _ in candidate[key]):
+            raise ValueError('Stored reason contains an invalid feature index')
         verify_candidate(candidate, x)
     return data, tree, info, x, candidates
 
 
 def pixels(image):
     return np.asarray(image, dtype=np.uint8).reshape(-1).astype(int).tolist()
+
+
+def representation(data):
+    return data['metadata'].get('representation', {}).get('mode', 'pixels')
+
+
+def boolean_grid(data, split, index):
+    key = f'{split}_features' if representation(data) == 'pixels' else f'{split}_pixel_features'
+    row = np.asarray(data[key][index]).reshape(-1)
+    grid = int(data['metadata']['feature_spec']['grid_size'])
+    if len(row) != grid * grid or not np.isin(row, [0, 1]).all():
+        raise ValueError('Missing or invalid saved Boolean pixel grid')
+    return row.astype(int).tolist()
+
+
+def feature_definitions(data):
+    from application_mnist.concept_patterns.miner import PatternSettings
+    rep = data['metadata'].get('representation', {})
+    mode = representation(data)
+    if mode == 'pixels':
+        return []
+    grid = int(data['metadata']['feature_spec']['grid_size'])
+    doc = rep['dictionary']
+    settings = PatternSettings(**doc['settings'])
+    definitions = []
+    if mode == 'hybrid':
+        definitions.extend({'index': i, 'name': str(data['feature_names'][i]), 'kind': 'pixel',
+                            'cells': [[i, True]], 'maxMismatches': 0} for i in range(grid * grid))
+    for number, pattern in enumerate(doc['patterns'], 1):
+        cells = [[int(i), bool(v)] for i, v in pattern['literals']]
+        if any(not 0 <= i < grid * grid for i, _ in cells):
+            raise ValueError('Concept cell outside Boolean grid')
+        definitions.append({'index': len(definitions), 'name': f'Concept {number}', 'kind': 'concept',
+                            'cells': cells, 'maxMismatches': settings.mismatch_budget(len(cells))})
+    if len(definitions) != len(data['feature_names']):
+        raise ValueError('Feature dictionary length does not match model')
+    return definitions
+
+
+def describe_term(term, data, definitions=None):
+    grid = int(data['metadata']['feature_spec']['grid_size'])
+    if representation(data) == 'pixels':
+        return annotate(term, grid)
+    definitions = feature_definitions(data) if definitions is None else definitions
+    return [{'index': i, 'requiresInk': bool(v), **definitions[i]} for i, v in term]
 
 
 def label_name(data, value):
@@ -182,11 +252,19 @@ def runs():
         for directory in sorted(OUTPUTS.iterdir()):
             if directory.is_dir() and all((directory / f).exists() for f in ('models.csv','mistakes.csv','revisions.csv','settings.json')):
                 found.append(directory.name)
+    found.extend(notebook_models.bundles(ROOT))
     return {'runs': found, 'location': str(OUTPUTS)}
 
 
 @app.get('/api/models')
 def models(run: str):
+    if run.startswith(notebook_models.PREFIX):
+        try:
+            notebook_models.prepare(ROOT, OUTPUTS, run)
+        except Exception as exc:
+            raise HTTPException(400, f'Notebook model: {type(exc).__name__}: {exc}') from exc
+        for cached in (table, settings, prepared_data, fitted_tree):
+            cached.cache_clear()
     rows = table(run, 'models.csv')
     mistakes = table(run, 'mistakes.csv')
     counts = {}
@@ -196,9 +274,10 @@ def models(run: str):
     return {'models': [{'id': r['model_id'], 'task': r['task'], 'grid': int(r['grid']),
                         'tree': r['tree'], 'valAccuracy': round(float(r['val_accuracy']), 4),
                         'feedbackCount': counts.get(r['model_id'], 0),
+                        'representation': settings(run).get('representation', 'pixels'),
                         'scenario': settings(run).get('scenario'),
                         'description': settings(run).get('scenario_details',{}).get('description','')}
-                       for r in rows if r['status'] == 'ok' and counts.get(r['model_id'], 0)]}
+                       for r in rows if r['status'] == 'ok' and (counts.get(r['model_id'], 0) or run.startswith(notebook_models.PREFIX))]}
 
 
 @app.get('/api/mistakes')
@@ -220,7 +299,10 @@ def example(run: str, model_id: str, mistake_index: int = Query(ge=0)):
         data, tree, info, x, candidates = context(run, model_id, mistake_index)
         grid = int(data['metadata']['feature_spec']['grid_size'])
         split = info['feedback_split']
-        return {'modelId': model_id, 'index': mistake_index, 'split': split,
+        definitions = feature_definitions(data)
+        return {'representation': representation(data), 'definitions': definitions,
+                'booleanPixels': boolean_grid(data, split, mistake_index),
+                'modelId': model_id, 'index': mistake_index, 'split': split,
                 'pixels': pixels(data[f'{split}_images'][mistake_index]),
                 'features': x.astype(int).tolist(), 'grid': grid,
                 'threshold': float(model_row(run, model_id)['threshold']),
@@ -230,11 +312,11 @@ def example(run: str, model_id: str, mistake_index: int = Query(ge=0)):
                 'distance': int(float(info['nearest_distance'])),
                 'complete': info['enumeration_complete'].lower() == 'true',
                 'scenario': data['metadata'].get('scenario'),
-                'scenarioDetails': data['metadata'].get('scenario_details'),
+                'scenarioDetails': data['metadata'].get('scenario_details') if data['metadata'].get('scenario') != 'notebook_model' else None,
                 'candidates': [{**{k: c[k] for k in ('index','source_count')},
-                                'source': annotate(c['source'], grid),
-                                'kept': annotate(c['kept'], grid),
-                                'removed': annotate(c['removed'], grid)} for c in candidates]}
+                                'source': describe_term(c['source'], data, definitions),
+                                'kept': describe_term(c['kept'], data, definitions),
+                                'removed': describe_term(c['removed'], data, definitions)} for c in candidates]}
     except (ValueError, IndexError, KeyError) as exc:
         raise HTTPException(422, str(exc)) from exc
     except RuntimeError as exc:
@@ -255,8 +337,9 @@ def family(run: str, model_id: str, mistake_index: int = Query(ge=0), candidate_
         def actual_examples(mask):
             ids = choose_diverse(train, mask, count=3, anchor=x)
             return [{'pixels': pixels(data['train_images'][i]),
-                     'features': train[i].astype(int).tolist()} for i in ids]
-        old_synthetic, new_synthetic = completions(train, source, kept, removed, count=3, seed=candidate_index+42+sample_seed)
+                     'features': train[i].astype(int).tolist(), 'booleanPixels': boolean_grid(data, 'train', i)} for i in ids]
+        old_synthetic, new_synthetic = (completions(train, source, kept, removed, count=3, seed=candidate_index+42+sample_seed)
+                                        if representation(data) == 'pixels' else ([], []))
         counterfactual = x.copy()
         for i, value in removed:
             counterfactual[i] = int(value)
@@ -267,9 +350,9 @@ def family(run: str, model_id: str, mistake_index: int = Query(ge=0), candidate_
                 'realNewlyAllowedCount': int(relaxed_mask.sum()),
                 'syntheticOriginal': old_synthetic,
                 'syntheticRelaxed': new_synthetic,
-                'counterfactual': counterfactual.astype(int).tolist(),
+                'counterfactual': counterfactual.astype(int).tolist() if representation(data) == 'pixels' else [],
                 'feedbackFeatures': x.astype(int).tolist(),
-                'removed': annotate(removed, int(data['metadata']['feature_spec']['grid_size'])),
+                'removed': describe_term(removed, data),
                 'note': 'Real examples are unlabeled training images. Synthetic completions are Boolean patterns, not real handwritten digits.'}
     except (ValueError, IndexError, KeyError) as exc:
         raise HTTPException(422, str(exc)) from exc
@@ -303,6 +386,8 @@ def revision_export(run: str, model_id: str, mistake_index: int = Query(ge=0), c
                 'provenance': {'run': run, 'model_id': model_id, 'feedback_split': info['feedback_split'],
                                'mistake_index': mistake_index, 'candidate_index': candidate_index,
                                'enumeration_complete': info['enumeration_complete'].lower() == 'true'},
+                'representation': data['metadata'].get('representation', {'mode': 'pixels'}),
+                'feature_spec': data['metadata']['feature_spec'],
                 'note': 'Load with application_mnist.revision.revise.load_revision(path).'
                 }
     except (ValueError, KeyError, IndexError) as exc:
@@ -324,6 +409,21 @@ def atlas(run: str, model_id: str, mistake_index: int = Query(ge=0)):
             if row['model_id']==model_id and int(row['desired_label'])==desired:
                 sources.append(parse_term(row['source_reason']))
         grid=int(data['metadata']['feature_spec']['grid_size'])
+        if representation(data) != 'pixels':
+            X, y = data['train_features'], data['train_labels']
+            definitions = feature_definitions(data)
+            classes = []
+            for label in (0, 1):
+                terms = [parse_term(row['source_reason']) for row in table(run, 'revisions.csv')
+                         if row['model_id'] == model_id and int(row['desired_label']) == label]
+                evidence = concept_evidence(definitions, X, y, grid, terms, label)
+                evidence.update(label=label, name=label_name(data, label),
+                                empiricalInk=data['train_pixel_features'][y == label].mean(axis=0).tolist())
+                classes.append(evidence)
+            return {'representation': representation(data), 'grid': grid, 'targetLabel': desired,
+                    'classes': classes, 'featureRows': classes[desired]['featureRows'],
+                    'discoveredUniqueSourceReasons': classes[desired]['discoveredUniqueSourceReasons'],
+                    'caveat': 'Distinct saved source PIs only; not all classifier PIs. Search limits and feedback selection bias the sample.'}
         return build_atlas(
             data['train_features'],data['train_labels'],desired,x,candidates,sources,grid,
             clean_train=data.get('train_clean_features'),

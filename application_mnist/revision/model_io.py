@@ -36,7 +36,9 @@ def load_experiment(output_dir, *, dataset_path= None, max_nodes= 150_000, verif
     no_file = output / 'negative_formula.json'
     no = read_formula(no_file) if no_file.exists() else None
     if dataset_path is None:
-        candidate = output.parents[2] / 'data' / 'processed' / (output.name + '.npz')
+        candidate = output / 'data.npz'
+        if not candidate.exists():
+            candidate = output.parents[2] / 'data' / 'processed' / (output.name + '.npz')
         if not candidate.exists():
             candidate = Path(__file__).resolve().parents[1] / 'data' / 'processed' / (output.name + '.npz')
         dataset_path = candidate

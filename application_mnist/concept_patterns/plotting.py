@@ -110,17 +110,17 @@ def plot_matched_examples(pattern, X, images, grid_size, mismatch_budget=0,
     return fig
 
 
-def plot_activations(X, patterns, limit=70, max_patterns=20, seed=10):
+def plot_activations(X, patterns, limit=70, max_patterns=20, seed=10, mismatch_budget=0):
     from .miner import transform
     rng = np.random.default_rng(seed)
     sample = rng.choice(len(X), min(len(X), limit), replace=False)
-    mat = transform(np.asarray(X)[sample], patterns[:max_patterns], 0)
+    mat = transform(np.asarray(X)[sample], patterns[:max_patterns], mismatch_budget)
     # Use exact matches for a conservative visualization, independent of mining fuzziness.
     fig, ax = plt.subplots(figsize=(max(5, mat.shape[1]*.4), 5))
     im = ax.imshow(mat, cmap='Blues', interpolation='nearest', aspect='auto', vmin=0, vmax=1)
     ax.set_xlabel('Concept ID')
     ax.set_ylabel('Sampled target-class training image')
-    ax.set_title('Exact activation of learned concept functions')
+    ax.set_title('Activation of learned concept functions')
     ax.set_xticks(np.arange(mat.shape[1]), [str(i+1) for i in range(mat.shape[1])])
     fig.colorbar(im, ax=ax, fraction=.02, pad=.02)
     fig.tight_layout()

@@ -2,13 +2,13 @@ import { useEffect, useRef, type PointerEvent } from 'react';
 import type { Literal } from './types';
 
 type OriginalImageProps = {
-  pixels: number[]; grid: number; marked: number[]; blockers: Literal[];
+  pixels: number[]; booleanPixels?: number[]; grid: number; marked: number[]; blockers: Literal[];
   brush?: 'paint' | 'erase' | 'ink' | 'remove';
   onMark?: (index: number, mode: 'paint' | 'erase') => void;
   onPixel?: (index: number, mode: 'ink' | 'remove') => void;
 };
 
-export function OriginalImage({ pixels, grid, marked, blockers, brush = 'paint', onMark, onPixel }: OriginalImageProps) {
+export function OriginalImage({ pixels, booleanPixels, grid, marked, blockers, brush = 'paint', onMark, onPixel }: OriginalImageProps) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const canvas = ref.current;
@@ -27,14 +27,15 @@ export function OriginalImage({ pixels, grid, marked, blockers, brush = 'paint',
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(offscreen, 0, 0, 280, 280);
     const step = 280 / grid;
+    if (booleanPixels) booleanPixels.forEach((v,i) => {ctx.fillStyle = v ? '#fff' : '#111'; ctx.fillRect(i%grid*step, Math.floor(i/grid)*step,step,step);});
     ctx.fillStyle = 'rgba(42, 111, 219, 0.38)';
     marked.forEach(i => ctx.fillRect((i % grid) * step, Math.floor(i / grid) * step, step, step));
     ctx.strokeStyle = 'rgba(255,255,255,.16)'; ctx.lineWidth = 0.7;
     for (let k = 1; k < grid; k++) { ctx.beginPath(); ctx.moveTo(k * step, 0); ctx.lineTo(k * step, 280); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(0, k * step); ctx.lineTo(280, k * step); ctx.stroke(); }
     ctx.lineWidth = 2.5; ctx.strokeStyle = '#e6a14a';
-    blockers.forEach(l => ctx.strokeRect(l.col * step + 1.5, l.row * step + 1.5, step - 3, step - 3));
-  }, [pixels, grid, marked, blockers]);
+    blockers.forEach(l => (l.cells ?? [[l.index, l.requiresInk]]).forEach(([i]) => ctx.strokeRect(i%grid * step + 1.5, Math.floor(i/grid) * step + 1.5, step - 3, step - 3)));
+  }, [pixels, booleanPixels, grid, marked, blockers]);
 
   function onPointer(e: PointerEvent<HTMLCanvasElement>) {
     if (!onMark && !onPixel) return;

@@ -135,7 +135,8 @@ def shortcut_data(raw, task=None, grid=7, threshold=0.2, train_limit=1600,
 def run_failure_experiment(data, output_dir, model_name='tree', max_depth=5, min_leaf=8,
                            mistakes_limit=12, max_models=6, max_reasons=30,
                            max_queries_per_model=300, max_sdd_elements=150000,
-                           seed=10):
+                           seed=10, representation="pixels", concept_settings=None,
+                           concept_dictionary=None, saved_model=None):
     """Train a tree, save exact artifacts and enumerate revision candidates.
 
     Reuses the same CSV schema as revision_generalization, plus scenario assets.
@@ -149,6 +150,10 @@ def run_failure_experiment(data, output_dir, model_name='tree', max_depth=5, min
     require_rgr()
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    from application_mnist.data.representations import prepare_representation
+    data = prepare_representation(data, representation, out / 'concept_patterns',
+                                  concept_settings, concept_dictionary)
+    representation = data['metadata'].get('representation', {}).get('mode', 'pixels')
     grid = int(data['metadata']['feature_spec']['grid_size'])
     threshold = float(data['metadata']['feature_spec']['threshold'])
     task = data['metadata']['task']
@@ -158,10 +163,11 @@ def run_failure_experiment(data, output_dir, model_name='tree', max_depth=5, min
     asset = out / 'assets' / model_id
     asset.mkdir(parents=True,exist_ok=True)
     save_prepared(data,asset/'data.npz')
-    model = fit_tree(data, TreeSettings(max_depth=max_depth,min_samples_leaf=min_leaf,seed=seed))
+    model = saved_model if saved_model is not None else fit_tree(
+        data, TreeSettings(max_depth=max_depth,min_samples_leaf=min_leaf,seed=seed))
     joblib.dump(model,asset/'tree.joblib')
     config = {'scenario_storage':'v1', 'scenario':scenario,'scenario_details':data['metadata']['scenario_details'],
-              'model_id':model_id, 'seed':seed,'grid':grid,'threshold':threshold,
+              'representation':representation, 'model_id':model_id, 'seed':seed,'grid':grid,'threshold':threshold,
               'max_depth':max_depth,'min_leaf':min_leaf,
               'feedback_split':'val','evaluation_splits':['val','test'],
               'mistakes_per_tree':mistakes_limit, 'max_models':max_models,

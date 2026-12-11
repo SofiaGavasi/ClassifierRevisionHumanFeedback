@@ -1,8 +1,8 @@
 import type { Candidate } from './types';
 
-export function rankedCandidates(candidates: Candidate[], marked: number[]) {
+export function rankedCandidates(candidates: Candidate[], marked: number[], featureIndices = false) {
   const selected = new Set(marked);
-  return candidates.map(c => ({ ...c, overlap: c.removed.filter(l => selected.has(l.index)).length }))
+  return candidates.map(c => ({ ...c, overlap: c.removed.filter(l => featureIndices ? selected.has(l.index) : (l.cells ?? [[l.index, l.requiresInk]]).some(([i]) => selected.has(i))).length }))
     .sort((a, b) => b.overlap - a.overlap || a.removed.length - b.removed.length || a.index - b.index);
 }
 

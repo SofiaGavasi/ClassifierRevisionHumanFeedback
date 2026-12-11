@@ -28,10 +28,17 @@ def main(argv= None):
     parser.add_argument("--depths", default="2,3,4,5,6,8,None")
     parser.add_argument("--min-leaf-sizes", default="1,5,10,20")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument('--dictionary', type=Path)
+    parser.add_argument('--representation', choices=['pixels', 'concepts', 'hybrid'], default='pixels')
     args = parser.parse_args(argv)
 
     data = load_prepared(args.data)
     out = args.out or Path(__file__).resolve().parent / "outputs" / args.data.stem
+    if args.representation != 'pixels':
+        from application_mnist.data.representations import apply_representation
+        data = apply_representation(data, args.dictionary, args.representation)
+        if args.out is None:
+            out = out.with_name(out.name + '_' + args.representation)
     model, settings, rows = tune_trees(
         data, depths=_depth_list(args.depths),
         min_leaf_sizes=tuple(int(x) for x in args.min_leaf_sizes.split(",")), seed=args.seed)
