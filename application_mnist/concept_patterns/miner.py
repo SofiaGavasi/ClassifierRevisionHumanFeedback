@@ -106,6 +106,8 @@ class ConceptPattern:
     contrast: float
     compactness: float
     score: float
+    mismatch_override: int | None = None
+    origin: str | None = None
 
     @property
     def size(self):
@@ -122,6 +124,9 @@ class ConceptPattern:
     def to_dict(self):
         result = asdict(self)
         result['literals'] = [[int(index), int(value)] for index, value in self.literals]
+        # Preserve the legacy JSON format for ordinary mined patterns.
+        for field in ('mismatch_override', 'origin'):
+            if result[field] is None: result.pop(field)
         return result
 
 
@@ -220,12 +225,23 @@ def matches(X, literals, max_mismatches=0):
     return (X[:, cols] != required).sum(axis=1) <= max_mismatches
 
 
+def pattern_mismatch_budget(pattern, settings):
+    """Use a per-pattern tolerance when explicitly specified; legacy patterns inherit settings."""
+    literals = pattern['literals'] if isinstance(pattern, dict) else pattern.literals
+    override = pattern.get('mismatch_override') if isinstance(pattern, dict) else pattern.mismatch_override
+    if override is not None:
+        if not isinstance(override, int) or not 0 <= override < len(literals):
+            raise ValueError('Invalid per-pattern mismatch override')
+        return override
+    return settings.mismatch_budget(len(literals)) if isinstance(settings, PatternSettings) else settings
+
+
 def transform(X, patterns, max_mismatches=0):
     """Concept activation matrix (n_images, n_concepts), no ground truth used."""
     X = np.asarray(X)
     if X.ndim != 2:
         raise ValueError('X must have shape (n, n_features)')
-    return np.column_stack([matches(X, p.literals, max_mismatches.mismatch_budget(p.size) if isinstance(max_mismatches, PatternSettings) else max_mismatches) for p in patterns]).astype(np.uint8) if patterns else np.zeros((len(X), 0), dtype=np.uint8)
+    return np.column_stack([matches(X, p.literals, pattern_mismatch_budget(p, max_mismatches)) for p in patterns]).astype(np.uint8) if patterns else np.zeros((len(X), 0), dtype=np.uint8)
 
 
 def _mine_once(X_target, X_other=None, settings=None, target_digit=None, seed_cell=None):
@@ -433,6 +449,7 @@ def load_patterns(path):
         literals=tuple((int(i), int(v)) for i, v in p['literals']),
         target_support=float(p['target_support']), other_support=float(p['other_support']),
         exact_support=float(p['exact_support']), contrast=float(p['contrast']),
-        compactness=float(p['compactness']), score=float(p['score']))
+        compactness=float(p['compactness']), score=float(p['score']),
+        mismatch_override=p.get('mismatch_override'), origin=p.get('origin'))
         for p in doc['patterns']]
     return settings, patterns, doc.get('summary', {})

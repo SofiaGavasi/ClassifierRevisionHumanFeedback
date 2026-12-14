@@ -230,13 +230,14 @@ def load(body: dict):
         path = checked_path(body['path'], 'concepts.json')
         doc = json.loads(path.read_text(encoding='utf-8'))
         data = matching_data(path, doc)
+        from application_mnist.concept_patterns.miner import pattern_mismatch_budget
         settings = PatternSettings(**doc['settings'])
         patterns = []
         for i, p in enumerate(doc['patterns']):
             group = doc.get('pattern_groups', [None] * len(doc['patterns']))[i]
-            mask = matches(data['train_features'], p['literals'], settings.mismatch_budget(len(p['literals']))) if data is not None else None
+            mask = matches(data['train_features'], p['literals'], pattern_mismatch_budget(p, settings)) if data is not None else None
             stats = count_by_class(mask, data['train_labels']) if mask is not None else None
-            patterns.append(dict(p, group=group, tolerance=settings.mismatch_budget(len(p['literals'])), stats=stats))
+            patterns.append(dict(p, group=group, tolerance=pattern_mismatch_budget(p, settings), stats=stats))
         return {'grid': settings.grid_size, 'patterns': patterns, 'classes': averages(data) if data is not None else [],
                 'provenance': doc.get('provenance', {}), 'settings': doc['settings']}
     except (ValueError, KeyError, OSError, RuntimeError) as exc:

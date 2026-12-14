@@ -5,6 +5,7 @@ All perturbations are deterministic and stored with every run's saved dataset.
 """
 
 import numpy as np
+from application_mnist.data.shortcut_rules import RULE_ARITY, DEFAULT_CUE_CELLS, sample_cues, evaluate_rule
 
 from application_mnist.data.features import FeatureSpec, encode_boolean
 from application_mnist.data.pipeline import BinaryTask, prepare_dataset
@@ -86,42 +87,69 @@ def place_marker(images, labels, grid, cell, shape, correlation, seed, cells=Non
     return out, on.astype(np.uint8)
 
 
+def cue_groups(grid, cell=(0, 0), shape='single', shortcut_rule='single', cue_cells=None):
+    """Each logical cue occupies a disjoint, fixed physical patch."""
+    if shortcut_rule not in RULE_ARITY:
+        raise ValueError(f'Unknown shortcut rule {shortcut_rule}')
+    arity = RULE_ARITY[shortcut_rule]
+    anchors = ([cell] if arity == 1 else DEFAULT_CUE_CELLS[:arity]) if cue_cells is None else cue_cells
+    if len(anchors) != arity:
+        raise ValueError(f'{shortcut_rule} requires {arity} cue anchors')
+    groups = [marker_cells_at_resolution(grid, anchor, shape) for anchor in anchors]
+    flattened = [item for group in groups for item in group]
+    if len(set(flattened)) != len(flattened):
+        raise ValueError('Shortcut cue footprints must not overlap')
+    return groups
+
+
+def condition_cells(grid, condition):
+    """Physical footprint for visualizations and experiment plans (08 schema)."""
+    return [cell for group in cue_groups(grid, condition.get('cell', (0,0)),
+        condition.get('shape', 'single'), condition.get('shortcut_rule', 'single'),
+        condition.get('cue_cells')) for cell in group]
+
+
 def shortcut_variant(raw, *, grid=7, threshold=0.2, marker_cell=(0, 0),
                      marker_shape='single', train_correlation=0.97,
                      evaluation_correlation=0.05, train_noise=0.0,
                      evaluation_noise=0.0, train_limit=1600, test_limit=400,
-                     val_fraction=0.2, seed=10, task=None):
-    """Make leak-free, paired, reproducible MNIST splits with a controlled shortcut.
+                     val_fraction=0.2, seed=10, task=None, include_shortcut_concept=True,
+                     shortcut_rule='single', cue_cells=None, train_class_correlation=None,
+                     evaluation_class_correlation=None):
+    """Controlled logical shortcuts; sample visible cues conditional on rule output.
 
-    Source image IDs are identical for different conditions at the same seed.
-    Only the added cue/noise differs. Validation is used for feedback, never test.
+    The legacy *_marker array now denotes the rule output (not each component).
+    *_cue_bits records individual visible cue states. Scalar correlations are
+    per-class agreement probabilities unless class-specific overrides are set.
     """
     task = task or BinaryTask(kind='pair', positive_digit=3, negative_digit=8)
+    if not 0 <= threshold < 1:
+        raise ValueError('Shortcut encoding requires threshold in [0,1)')
     spec = FeatureSpec(grid_size=grid, threshold=threshold)
     data = prepare_dataset(raw, task=task, features=spec,
                            train_limit=train_limit, test_limit=test_limit,
                            val_fraction=val_fraction, seed=seed)
     cell = tuple(map(int, marker_cell))
-    actual_cells = marker_cells_at_resolution(grid, cell, marker_shape)
-    feature_ids = [r*grid + c for r, c in actual_cells]
+    groups = cue_groups(grid, cell, marker_shape, shortcut_rule, cue_cells)
+    actual_cells = [v for group in groups for v in group]
+    feature_groups = [[r*grid+c for r,c in group] for group in groups]
+    feature_ids = [i for group in feature_groups for i in group]
     data['metadata']['scenario'] = 'shortcut_marker'
     data['metadata']['scenario_details'] = {
-        'description': 'Controlled shortcut cue at chosen cell, with optional Boolean-cell noise',
+        'description': 'Controlled visual Boolean shortcut, with optional Boolean-cell noise',
+        'shortcut_rule': shortcut_rule, 'cue_feature_groups': feature_groups,
+        'cue_cells': [list(a) for a in (cue_cells if cue_cells is not None else ([cell] if shortcut_rule=='single' else DEFAULT_CUE_CELLS[:RULE_ARITY[shortcut_rule]]))],
         'marker_cell': list(cell), 'marker_shape': marker_shape,
-        'train_correlation': float(train_correlation),
-        'evaluation_correlation': float(evaluation_correlation),
-        'train_noise_rate': float(train_noise),
-        'evaluation_noise_rate': float(evaluation_noise),
-        'marker_feature_index': int(feature_ids[0]),
-        'marker_feature_indices': feature_ids,
-        'marker_cells': actual_cells,
-        'reference_grid': 7, 'physical_cue_pixels_per_base_cell': 4,
-        'physical_noise_grid': 7,
+        'train_correlation': float(train_correlation), 'evaluation_correlation': float(evaluation_correlation),
+        'train_class_correlation': train_class_correlation, 'evaluation_class_correlation': evaluation_class_correlation,
+        'train_noise_rate': float(train_noise), 'evaluation_noise_rate': float(evaluation_noise),
+        'marker_feature_index': int(feature_ids[0]), 'marker_feature_indices': feature_ids,
+        'include_shortcut_concept': bool(include_shortcut_concept), 'marker_cells': actual_cells,
+        'reference_grid': 7, 'physical_cue_pixels_per_base_cell': 4, 'physical_noise_grid': 7,
         'warning': 'Synthetic marker and cell-flip corruption; not untouched MNIST images.'}
-    # Make the NOISE, like the marker, physically identical across grid resolutions.
-    # Flip 4x4 reference cells; a 14x14 model sees four Boolean features per flipped block.
     noise_spec = FeatureSpec(grid_size=7, threshold=threshold)
-    noise_excluded = [r*7 + c for r, c in marker_cells(7, cell, marker_shape)]
+    noise_excluded = [r*7+c for group in cue_groups(7, cell, marker_shape, shortcut_rule, cue_cells) for r,c in group]
+    width = 28 // grid
     for split, j in [('train', 0), ('val', 1), ('test', 2)]:
         imgs = data[f'{split}_images'].copy()
         data[f'{split}_clean_images'] = imgs.copy()
@@ -129,15 +157,45 @@ def shortcut_variant(raw, *, grid=7, threshold=0.2, marker_cell=(0, 0),
         noise = train_noise if split == 'train' else evaluation_noise
         altered = add_cell_noise(imgs, noise_spec, noise, seed*101 + j + 11, noise_excluded)
         corr = train_correlation if split == 'train' else evaluation_correlation
-        altered, marker = place_marker(altered, data[f'{split}_labels'], grid,
-                                       cell, marker_shape, corr,
-                                       seed*101 + j + 37, cells=actual_cells)
+        class_corr = train_class_correlation if split == 'train' else evaluation_class_correlation
+        bits, marker = sample_cues(data[f'{split}_labels'], shortcut_rule, corr, seed*101+j+37, class_corr)
+        for k, group in enumerate(groups):
+            for r,c in group:
+                altered[:, r*width:(r+1)*width, c*width:(c+1)*width] = bits[:, k,None,None]*255
         data[f'{split}_images'] = altered
-        data[f'{split}_features'] = encode_boolean(altered, spec).astype(np.uint8)
+        X = encode_boolean(altered, spec).astype(np.uint8)
+        data[f'{split}_features'] = X
         data[f'{split}_marker'] = marker
-        if not np.all(data[f'{split}_features'][:, feature_ids] == marker[:, None]):
-            raise AssertionError('Marker is not correctly represented by Boolean features')
+        data[f'{split}_cue_bits'] = bits
+        for k, ids in enumerate(feature_groups):
+            if not np.all(X[:,ids] == bits[:,k,None]):
+                raise AssertionError('Cue is not correctly represented by Boolean features')
+        assert np.array_equal(evaluate_rule(bits, shortcut_rule), marker)
     return data
+
+
+def logical_conditions():
+    """Additional rule structures and correlation controls, in the 08 schema."""
+    base = dict(cell=(0,0), shape='single', train_corr=.97, eval_corr=.05,
+                train_noise=0., eval_noise=0.)
+    result = [dict(base, name=f'reversed_{rule}', shortcut_rule=rule)
+              for rule in ('and','or','xor','xnor','implication','majority','multiplexer')]
+    result += [dict(base, name='decoupled_and', shortcut_rule='and', eval_corr=.5),
+               dict(base, name='stable_xor', shortcut_rule='xor', eval_corr=.97),
+               dict(base, name='one_sided_shortcut', shortcut_rule='single',
+                    train_class_correlation=(1.,.75), evaluation_class_correlation=(.2,.75))]
+    return result
+
+
+def all_shortcut_conditions():
+    return pilot_conditions() + logical_conditions()
+
+
+def as_suite_condition(condition):
+    """Translate the 08 configuration format to the general suite format."""
+    renames = {'cell':'marker_cell','shape':'marker_shape','train_corr':'train_correlation',
+               'eval_corr':'evaluation_correlation','eval_noise':'evaluation_noise'}
+    return dict({renames.get(k,k):v for k,v in condition.items()}, kind='shortcut')
 
 
 def pilot_conditions():
@@ -162,4 +220,8 @@ def make_condition_data(raw, condition, *, grid=7, threshold=.2,
         train_correlation=condition['train_corr'],
         evaluation_correlation=condition['eval_corr'],
         train_noise=condition['train_noise'], evaluation_noise=condition['eval_noise'],
-        train_limit=train_limit, test_limit=test_limit, seed=seed)
+        train_limit=train_limit, test_limit=test_limit, seed=seed,
+        include_shortcut_concept=condition.get('include_shortcut_concept', True),
+        shortcut_rule=condition.get('shortcut_rule', 'single'), cue_cells=condition.get('cue_cells'),
+        train_class_correlation=condition.get('train_class_correlation'),
+        evaluation_class_correlation=condition.get('evaluation_class_correlation'))

@@ -102,34 +102,14 @@ def apply_marker(images, labels, grid, correlation, seed):
 
 def shortcut_data(raw, task=None, grid=7, threshold=0.2, train_limit=1600,
                   test_limit=400, val_fraction=0.2, train_correlation=0.97,
-                  evaluation_correlation=0.10, seed=10):
-    """Confounded train cue: label-correlated marker; validation/test break it.
-
-    Train and validation come from disjoint originals before the patch is added.
-    Ideal for testing corrections of a known non-semantic shortcut. A tree may
-    still ignore the cue; the notebook reports its feature importance.
-    """
-    task = task or BinaryTask(kind='pair', positive_digit=3, negative_digit=8)
-    spec = FeatureSpec(grid_size=grid, threshold=threshold)
-    data = prepare_dataset(raw,task=task,features=spec,train_limit=train_limit,
-                           test_limit=test_limit,val_fraction=val_fraction,seed=seed)
-    data['metadata']['scenario'] = 'shortcut_marker'
-    data['metadata']['scenario_details'] = {
-        'description':'Label-correlated visible upper-left marker in training; inverted/decoupled at evaluation',
-        'train_correlation':train_correlation, 'evaluation_correlation':evaluation_correlation,
-        'marker_cell':[0,0],
-        'warning':'Edited images contain a synthetic square marker, not untouched MNIST originals.'}
-    for split in ('train','val','test'):
-        original = data[f'{split}_images'].copy()
-        data[f'{split}_clean_images'] = original
-        data[f'{split}_clean_features'] = data[f'{split}_features'].copy()
-        correlation = train_correlation if split=='train' else evaluation_correlation
-        images, marker = apply_marker(original, data[f'{split}_labels'],grid,correlation,seed+{'train':3,'val':4,'test':5}[split])
-        data[f'{split}_images'] = images
-        data[f'{split}_features'] = encode_boolean(images,spec).astype(np.uint8)
-        data[f'{split}_marker'] = marker
-        assert np.array_equal(data[f'{split}_features'][:,0], marker)
-    return data
+                  evaluation_correlation=0.10, seed=10, include_shortcut_concept=True,
+                  **shortcut_options):
+    """Shared shortcut generator for the single-scenario and sweep experiments."""
+    from application_mnist.experiments.shortcut_sweep import shortcut_variant
+    return shortcut_variant(raw, task=task, grid=grid, threshold=threshold,
+        train_limit=train_limit, test_limit=test_limit, val_fraction=val_fraction,
+        train_correlation=train_correlation, evaluation_correlation=evaluation_correlation,
+        seed=seed, include_shortcut_concept=include_shortcut_concept, **shortcut_options)
 
 
 def run_failure_experiment(data, output_dir, model_name='tree', max_depth=5, min_leaf=8,

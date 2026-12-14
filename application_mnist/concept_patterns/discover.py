@@ -2,9 +2,12 @@
 import argparse
 import csv
 import json
+import numpy as np
 from dataclasses import asdict, replace
 from pathlib import Path
-from .miner import PatternSettings, mine_patterns, save_patterns
+from .miner import (PatternSettings, ConceptPattern, mine_patterns, save_patterns,
+                    matches, pattern_mismatch_budget)
+from application_mnist.data.shortcut_rules import shortcut_terms
 from application_mnist.data.pipeline import load_prepared, save_prepared
 from application_mnist.data.representations import apply_representation, training_fingerprint
 
@@ -24,6 +27,27 @@ def save_dictionary(data, results, output_dir, groups, group_kind='binary'):
     for group, result in zip(groups, results):
         for p in result.patterns:
             pool.setdefault(p.literals, (p, int(group)))
+    # A controlled synthetic experiment can explicitly expose its visual cue.
+    # This is not a discovered pattern, and is exempt from mining size/support limits.
+    details = data['metadata'].get('scenario_details', {})
+    if details.get('include_shortcut_concept', False):
+        terms = shortcut_terms(details)
+        if not terms:
+            raise ValueError('Missing shortcut concept footprint')
+        for literals in terms:
+            cells = [i for i, _ in literals]
+            if min(cells) < 0 or max(cells) >= results[0].settings.grid_size ** 2:
+                raise ValueError('Invalid shortcut concept footprint')
+            X, y = data['train_features'], data['train_labels']
+            active = matches(X, literals, 0)
+            target_support = float(active[y == 1].mean())
+            other_support = float(active[y == 0].mean())
+            grid = results[0].settings.grid_size
+            rows, cols = zip(*(divmod(i, grid) for i in cells))
+            compactness = len(cells)/((max(rows)-min(rows)+1)*(max(cols)-min(cols)+1))
+            pool[literals] = (ConceptPattern(literals, target_support, other_support,
+                target_support, target_support-other_support, compactness, 0.,
+                mismatch_override=0, origin='synthetic_shortcut'), 1)
     if not pool:
         raise ValueError('No concepts selected; relax support, contrast or size constraints')
     patterns = [p for p, _ in pool.values()]
@@ -40,7 +64,8 @@ def save_dictionary(data, results, output_dir, groups, group_kind='binary'):
     doc['class_searches'] = [dict(r.summary(), group=int(group)) for group, r in zip(groups, results)]
     doc['summary'] = {'selected_patterns': len(pool),
                       'evaluated_candidates': sum(r.evaluated_candidates for r in results),
-                      'search_complete': all(r.search_complete for r in results)}
+                      'search_complete': all(r.search_complete for r in results),
+                      'explicit_shortcut_patterns': sum(p.origin == 'synthetic_shortcut' for p in patterns)}
     doc['pattern_groups'] = sources
     path.write_text(json.dumps(doc, indent=2), encoding='utf-8')
     for name, payload in [('settings', asdict(first.settings)), ('metadata', doc['provenance']),
@@ -49,10 +74,10 @@ def save_dictionary(data, results, output_dir, groups, group_kind='binary'):
     with (out / 'concept_statistics.csv').open('w', newline='', encoding='utf-8') as file:
         writer = csv.writer(file)
         writer.writerow(['concept', 'group', 'size', 'mismatch_budget', 'target_support',
-                         'other_support', 'exact_support', 'contrast', 'compactness', 'score'])
+                         'other_support', 'exact_support', 'contrast', 'compactness', 'score', 'origin'])
         for i, (p, group) in enumerate(pool.values(), 1):
-            writer.writerow([i, group, p.size, first.settings.mismatch_budget(p.size), p.target_support,
-                             p.other_support, p.exact_support, p.contrast, p.compactness, p.score])
+            writer.writerow([i, group, p.size, pattern_mismatch_budget(p, first.settings), p.target_support,
+                             p.other_support, p.exact_support, p.contrast, p.compactness, p.score, p.origin or 'mined'])
     return path
 
 

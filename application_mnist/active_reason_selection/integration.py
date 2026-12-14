@@ -43,6 +43,8 @@ def export_selected_revision(example, candidate_id, filename):
     as_list = lambda term: [[int(i), bool(v)] for i,v in term]
     payload = {
         'feature_names': list(names),
+        'feature_metadata': {key: example['data']['metadata'][key] for key in ('feature_spec','representation') if key in example['data']['metadata']},
+        'constant_fallback': bool(candidate.get('fallback',False)),
         'original_positive_dnf_terms': [as_list(term) for term in dnf.terms],
         'active_feature_indices': active,
         'desired_label': int(example['feedback_y']),
@@ -55,6 +57,7 @@ def export_selected_revision(example, candidate_id, filename):
             'mistake_index': example['feedback_index'],
             'candidate_index': int(candidate_id),
             'enumeration_complete': bool(example['enumeration_complete']),
+            'family_complete': bool(example.get('family_complete',False)),
             'selected_by': 'active_reason_selection',
         },
     }

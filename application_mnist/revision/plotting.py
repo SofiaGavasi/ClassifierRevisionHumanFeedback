@@ -83,7 +83,7 @@ def plot_reasons_grid(data, *, split, index, reasons, max_show=4):
 
 
 def concept_definition(data, index):
-    from application_mnist.concept_patterns.miner import PatternSettings
+    from application_mnist.concept_patterns.miner import PatternSettings, pattern_mismatch_budget
     rep = data['metadata']['representation']
     doc = rep['dictionary']
     settings = PatternSettings(**doc['settings'])
@@ -91,8 +91,8 @@ def concept_definition(data, index):
     offset = grid**2 if rep['mode'] == 'hybrid' else 0
     if index < offset:
         return grid, [(index, 1)], 0, f'Pixel {index + 1}'
-    pattern = doc['patterns'][index-offset]['literals']
-    return grid, pattern, settings.mismatch_budget(len(pattern)), f'Concept {index-offset+1}'
+    pattern = doc['patterns'][index-offset]
+    return grid, pattern['literals'], pattern_mismatch_budget(pattern, settings), f'Concept {index-offset+1}'
 
 
 def draw_concept(ax, data, image, index, truth, vector=None):

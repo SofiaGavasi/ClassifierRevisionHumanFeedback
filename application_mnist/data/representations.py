@@ -4,8 +4,9 @@ import hashlib
 import json
 from pathlib import Path
 import numpy as np
+from .shortcut_rules import shortcut_terms, truth_table, evaluate_rule
 from .features import FeatureSpec, encode_boolean
-from application_mnist.concept_patterns.miner import load_patterns, transform
+from application_mnist.concept_patterns.miner import load_patterns, transform, pattern_mismatch_budget
 
 
 def training_fingerprint(data):
@@ -42,9 +43,18 @@ def apply_representation(data, dictionary=None, mode='pixels', allow_external=Fa
         raise ValueError('Dictionary was not mined on this training split; use matching data or explicitly allow an audited external dictionary')
     if not patterns:
         raise ValueError('Empty concept dictionary')
+    details = data['metadata'].get('scenario_details', {})
+    if details.get('include_shortcut_concept', False):
+        expected = set(shortcut_terms(details))
+        actual = {p.literals for p in patterns if pattern_mismatch_budget(p, settings) == 0
+                  and p.origin == 'synthetic_shortcut'}
+        if not expected or actual != expected:
+            raise ValueError('Dictionary lacks the required exact shortcut concept(s); regenerate it or disable explicit cue inclusion')
+    elif details.get('include_shortcut_concept') is False and any(p.origin == 'synthetic_shortcut' for p in patterns):
+        raise ValueError('Explicit shortcut concept disabled; regenerate the dictionary without it')
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     definitions = {'feature_spec': asdict(spec),
-                   'patterns': [[p.literals, settings.mismatch_budget(p.size)] for p in patterns]}
+                   'patterns': [[p.literals, pattern_mismatch_budget(p, settings)] for p in patterns]}
     definition_id = hashlib.sha256(json.dumps(definitions, sort_keys=True).encode()).hexdigest()
     names = [f'concept_{definition_id[:12]}_{i+1:03d}' for i in range(len(patterns))]
     result = dict(data)
@@ -75,7 +85,7 @@ def transform_pixels(pixels, data):
         return pixels
     doc = rep['dictionary']
     settings = PatternSettings(**doc['settings'])
-    concepts = np.column_stack([matches(pixels, p['literals'], settings.mismatch_budget(len(p['literals'])))
+    concepts = np.column_stack([matches(pixels, p['literals'], pattern_mismatch_budget(p, settings))
                                 for p in doc['patterns']]).astype(np.uint8)
     return np.column_stack((pixels, concepts)) if rep['mode'] == 'hybrid' else concepts
 
@@ -127,4 +137,39 @@ def flip_pixel_features(data, split, cells):
     """Change the underlying pixels and recompute all dependent concept features."""
     X = data.get(f'{split}_pixel_features', data[f'{split}_features']).copy()
     X[:, cells] = 1 - X[:, cells]
+    return transform_pixels(X, data)
+
+
+def shortcut_feature_indices(data):
+    """Direct marker features only; excludes ordinary concepts merely touching the cue."""
+    cells = data['metadata'].get('scenario_details', {}).get('marker_feature_indices', [])
+    rep = data['metadata'].get('representation', {})
+    mode = rep.get('mode', 'pixels')
+    if mode == 'pixels': return list(cells)
+    offset = data['metadata']['feature_spec']['grid_size'] ** 2 if mode == 'hybrid' else 0
+    indices = list(cells) if offset else []
+    indices.extend(offset+i for i,p in enumerate(rep['dictionary']['patterns'])
+                   if p.get('origin') == 'synthetic_shortcut')
+    return indices
+
+
+def flip_shortcut_rule(data, split):
+    """Change a minimum number of cue bits to reverse the planted rule.
+
+    Among equally near assignments, choose the first lexicographic one. Recompute
+    every concept from the altered Boolean pixels. This is a deterministic
+    intervention, not an exhaustive measure of dependence on all cue patterns.
+    """
+    details = data['metadata']['scenario_details']
+    groups = details.get('cue_feature_groups') or [details['marker_feature_indices']]
+    rule = details.get('shortcut_rule', 'single')
+    X = data.get(f'{split}_pixel_features', data[f'{split}_features']).copy()
+    bits = np.column_stack([np.all(X[:, group] == 1, axis=1) for group in groups]).astype(np.uint8)
+    values = evaluate_rule(bits, rule)
+    rows, outcomes = truth_table(rule)
+    distances = np.sum(bits[:,None,:] != rows[None,:,:], axis=2)
+    distances[values[:,None] == outcomes[None,:]] = len(groups)+1
+    target = rows[np.argmin(distances, axis=1)]
+    for i, group in enumerate(groups):
+        X[:, group] = target[:,i,None]
     return transform_pixels(X, data)

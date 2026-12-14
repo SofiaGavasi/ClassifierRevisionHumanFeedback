@@ -69,7 +69,7 @@ def cache_path(root, outputs, run):
     return cache_folder(root, outputs) / digest
 
 
-def load_bundle(root, bundle):
+def load_bundle(root, bundle, *, verify_test=True):
     info = json.loads((bundle / 'model_info.json').read_text(encoding='utf-8'))
     data = load_prepared(dataset_path(root, bundle))
     validate_prepared(data)
@@ -83,6 +83,8 @@ def load_bundle(root, bundle):
     if model.n_features_in_ != len(data['feature_names']):
         raise ValueError('Saved model feature count differs from dataset')
     for split, key in [('train', 'train_metrics'), ('val', 'validation_metrics'), ('test', 'test_metrics')]:
+        if split == 'test' and not verify_test:
+            continue
         expected = info.get(key)
         if expected and 'accuracy' in expected:
             actual = split_metrics(model, data, split)

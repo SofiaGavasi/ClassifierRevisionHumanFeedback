@@ -18,7 +18,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .logic import annotate, matches, parse_term, weaken, verify_candidate, choose_diverse, completions
 from .atlas import build_atlas, concept_evidence
-from . import notebook_models
+from . import notebook_models, ars_revision_models
+from application_mnist.experiments import run_groups
 
 ROOT = Path(__file__).resolve().parents[3]
 OUTPUTS = Path(os.environ.get('MNIST_REVISION_OUTPUTS',
@@ -46,6 +47,8 @@ def run_dir(run):
     folder = (OUTPUTS / run).resolve()
     if folder.parent != OUTPUTS:
         raise HTTPException(400, 'Invalid run path')
+    if run_groups.is_group(folder) or ars_revision_models.is_prepared(folder):
+        return folder
     required = ('models.csv', 'mistakes.csv', 'revisions.csv', 'settings.json')
     if not all((folder / f).is_file() for f in required):
         raise HTTPException(404, f'Experiment files not found in {folder}')
@@ -53,26 +56,49 @@ def run_dir(run):
 
 
 @lru_cache(maxsize=40)
-def table(run, filename):
-    with (run_dir(run) / filename).open(encoding='utf-8-sig', newline='') as f:
+def table(run, filename, model_id=None):
+    folder = run_dir(run)
+    if ars_revision_models.is_prepared(folder):
+        try:
+            if filename == 'models.csv':
+                return [ars_revision_models.summary(folder, model_id)] if model_id else [ars_revision_models.summary(folder, r['model_id']) for r in ars_revision_models.model_rows(folder)]
+            with ars_revision_models.lock:
+                mistakes, revisions, _ = ars_revision_models.discover(folder, model_id)
+            return mistakes if filename == 'mistakes.csv' else revisions
+        except (ValueError, OSError, KeyError, RuntimeError) as exc:
+            raise HTTPException(422, f'ARS model: {exc}') from exc
+    if run_groups.is_group(folder):
+        try:
+            return run_groups.group_rows(folder, filename, model_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+    with (folder / filename).open(encoding='utf-8-sig', newline='') as f:
         return list(csv.DictReader(f))
 
 
 @lru_cache(maxsize=20)
-def settings(run):
-    cfg = json.loads((run_dir(run) / 'settings.json').read_text(encoding='utf-8'))
+def settings(run, model_id=None):
+    folder = run_dir(run)
+    if ars_revision_models.is_prepared(folder):
+        return ars_revision_models.summary(folder, model_id)
+    if run_groups.is_group(folder):
+        try:
+            folder, _ = run_groups.resolve_model(folder, model_id)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+    cfg = json.loads((folder / 'settings.json').read_text(encoding='utf-8'))
     return cfg
 
 
 def model_row(run, model_id):
-    row = next((r for r in table(run, 'models.csv') if r['model_id'] == model_id and r['status'] == 'ok'), None)
+    row = next((r for r in table(run, 'models.csv', model_id) if r['model_id'] == model_id and r['status'] == 'ok'), None)
     if row is None:
         raise HTTPException(404, 'Unknown or unsuccessful model')
     return row
 
 
 def mistake_row(run, model_id, mistake_index):
-    row = next((r for r in table(run, 'mistakes.csv')
+    row = next((r for r in table(run, 'mistakes.csv', model_id)
                 if r['model_id'] == model_id and int(r['mistake_index']) == mistake_index), None)
     if row is None:
         raise HTTPException(404, 'Unknown feedback image')
@@ -80,7 +106,7 @@ def mistake_row(run, model_id, mistake_index):
 
 
 def candidate_rows(run, model_id, index):
-    rows = [r for r in table(run, 'revisions.csv')
+    rows = [r for r in table(run, 'revisions.csv', model_id)
             if r['model_id'] == model_id and int(r['mistake_index']) == index]
     # Same candidate appears once per evaluation split. Do not read their outcomes.
     result = {}
@@ -103,17 +129,21 @@ def raw_mnist():
 
 @lru_cache(maxsize=8)
 def prepared_data(run, model_id):
+    folder = run_dir(run)
+    if ars_revision_models.is_prepared(folder):
+        return ars_revision_models.assets(folder, model_id)[0]
     from application_mnist.data.features import FeatureSpec
     from application_mnist.data.pipeline import BinaryTask, prepare_dataset
-    row, cfg = model_row(run, model_id), settings(run)
+    row, cfg = model_row(run, model_id), settings(run, model_id)
+    folder, original_id = run_groups.resolve_model(run_dir(run), model_id)
     if cfg.get('scenario_storage') == 'v1':
         from application_mnist.data.pipeline import load_prepared
-        return load_prepared(run_dir(run) / 'assets' / model_id / 'data.npz')
+        return load_prepared(folder / 'assets' / original_id / 'data.npz')
     mode = cfg.get('representation', 'pixels')
     if mode != 'pixels':
         from application_mnist.data.pipeline import load_prepared
         key = f"{row['task']}_g{row['grid']}_t{float(row['threshold']):g}"
-        path = run_dir(run) / 'prepared' / f'{key}_{mode}.npz'
+        path = folder / 'prepared' / f'{key}_{mode}.npz'
         if not path.is_file():
             raise ValueError(f'Saved concept dataset missing: {path}; rerun the experiment')
         data = load_prepared(path)
@@ -131,18 +161,22 @@ def prepared_data(run, model_id):
 
 @lru_cache(maxsize=5)
 def fitted_tree(run, model_id):
+    folder = run_dir(run)
+    if ars_revision_models.is_prepared(folder):
+        return ars_revision_models.assets(folder, model_id)[1]
     from application_mnist.decision_tree.training import TreeSettings, fit_tree
-    row, cfg = model_row(run, model_id), settings(run)
+    row, cfg = model_row(run, model_id), settings(run, model_id)
+    folder, original_id = run_groups.resolve_model(run_dir(run), model_id)
     if cfg.get('scenario_storage') == 'v1':
         import joblib
         # Only load locally generated, trusted artifacts. joblib uses pickle.
-        tree = joblib.load(run_dir(run) / 'assets' / model_id / 'tree.joblib')
+        tree = joblib.load(folder / 'assets' / original_id / 'tree.joblib')
         data = prepared_data(run,model_id)
         accuracy=float(np.mean(tree.predict(data['val_features'])==data['val_labels']))
         if not np.isclose(accuracy,float(row['val_accuracy']),rtol=0,atol=1e-10):
             raise ValueError('Saved scenario tree does not match model metrics')
         return tree
-    match = re.search(r'_(\d+)_s\d+$', model_id)
+    match = re.search(r'_(\d+)_s\d+$', original_id)
     if not match:
         raise ValueError('Cannot recover tree configuration index from model ID')
     tree_index = int(match.group(1))
@@ -199,7 +233,7 @@ def boolean_grid(data, split, index):
 
 
 def feature_definitions(data):
-    from application_mnist.concept_patterns.miner import PatternSettings
+    from application_mnist.concept_patterns.miner import PatternSettings, pattern_mismatch_budget
     rep = data['metadata'].get('representation', {})
     mode = representation(data)
     if mode == 'pixels':
@@ -216,7 +250,7 @@ def feature_definitions(data):
         if any(not 0 <= i < grid * grid for i, _ in cells):
             raise ValueError('Concept cell outside Boolean grid')
         definitions.append({'index': len(definitions), 'name': f'Concept {number}', 'kind': 'concept',
-                            'cells': cells, 'maxMismatches': settings.mismatch_budget(len(cells))})
+                            'cells': cells, 'maxMismatches': pattern_mismatch_budget(pattern, settings)})
     if len(definitions) != len(data['feature_names']):
         raise ValueError('Feature dictionary length does not match model')
     return definitions
@@ -248,21 +282,48 @@ def health():
 @app.get('/api/runs')
 def runs():
     found = []
+    prepared = []
     if OUTPUTS.is_dir():
         for directory in sorted(OUTPUTS.iterdir()):
-            if directory.is_dir() and all((directory / f).exists() for f in ('models.csv','mistakes.csv','revisions.csv','settings.json')):
+            if directory.is_dir() and not directory.is_symlink() and ars_revision_models.is_prepared(directory):
+                if ars_revision_models.model_rows(directory):
+                    found.append(directory.name)
+                    prepared.append(directory.name)
+                continue
+            if directory.is_dir() and (
+                    (run_groups.is_group(directory) and run_groups.members(directory)) or
+                    all((directory / f).is_file() for f in run_groups.FILES)):
                 found.append(directory.name)
     found.extend(notebook_models.bundles(ROOT))
-    return {'runs': found, 'location': str(OUTPUTS)}
+    return {'runs': found, 'location': str(OUTPUTS), 'preparedRuns': prepared}
 
 
 @app.get('/api/models')
 def models(run: str):
+    if not run.startswith(notebook_models.PREFIX):
+        folder = run_dir(run)
+        if ars_revision_models.is_prepared(folder):
+            ars_revision_models.clear()
+            for cached in (table, settings, prepared_data, fitted_tree):
+                cached.cache_clear()
+            try:
+                rows = [ars_revision_models.summary(folder, r['model_id']) for r in ars_revision_models.model_rows(folder)]
+                return {'models': [{'id': r['model_id'], 'task': r['task'], 'grid': int(r['grid']),
+                                   'tree': r['tree'], 'valAccuracy': round(r['val_accuracy'], 4),
+                                   'feedbackCount': r['feedback_count'], 'representation': r['representation'],
+                                   'scenario': r['scenario'], 'description': r['scenario_details'].get('description', ''),
+                                   'prepared': True} for r in rows]}
+            except (ValueError, OSError, KeyError, RuntimeError) as exc:
+                raise HTTPException(422, f'ARS suite: {exc}') from exc
     if run.startswith(notebook_models.PREFIX):
         try:
             notebook_models.prepare(ROOT, OUTPUTS, run)
         except Exception as exc:
             raise HTTPException(400, f'Notebook model: {type(exc).__name__}: {exc}') from exc
+        for cached in (table, settings, prepared_data, fitted_tree):
+            cached.cache_clear()
+    if run_groups.is_group(run_dir(run)):
+        # Refresh after a notebook appends or reruns members.
         for cached in (table, settings, prepared_data, fitted_tree):
             cached.cache_clear()
     rows = table(run, 'models.csv')
@@ -274,18 +335,23 @@ def models(run: str):
     return {'models': [{'id': r['model_id'], 'task': r['task'], 'grid': int(r['grid']),
                         'tree': r['tree'], 'valAccuracy': round(float(r['val_accuracy']), 4),
                         'feedbackCount': counts.get(r['model_id'], 0),
-                        'representation': settings(run).get('representation', 'pixels'),
-                        'scenario': settings(run).get('scenario'),
-                        'description': settings(run).get('scenario_details',{}).get('description','')}
+                        'representation': settings(run, r['model_id']).get('representation', 'pixels'),
+                        'scenario': (r['member_run'].rsplit('_', 1)[0] if r.get('member_run') else settings(run, r['model_id']).get('scenario')),
+                        'description': settings(run, r['model_id']).get('scenario_details',{}).get('description','')}
                        for r in rows if r['status'] == 'ok' and (counts.get(r['model_id'], 0) or run.startswith(notebook_models.PREFIX))]}
 
 
 @app.get('/api/mistakes')
 def mistakes(run: str, model_id: str):
     model_row(run, model_id)
-    records = [r for r in table(run, 'mistakes.csv')
+    records = [r for r in table(run, 'mistakes.csv', model_id)
                if r['model_id'] == model_id and r['status'] == 'ok' and int(r['distinct_revisions'] or 0) > 0]
-    return {'mistakes': [{'index': int(r['mistake_index']),
+    message = ''
+    folder = run_dir(run)
+    if ars_revision_models.is_prepared(folder):
+        with ars_revision_models.lock:
+            _, _, message = ars_revision_models.discover(folder, model_id)
+    return {'message': message, 'mistakes': [{'index': int(r['mistake_index']),
                           'candidateCount': int(r['distinct_revisions']),
                           'complete': r['enumeration_complete'].lower() == 'true',
                           'distance': int(float(r['nearest_distance'])),
@@ -405,7 +471,7 @@ def atlas(run: str, model_id: str, mistake_index: int = Query(ge=0)):
         # Only source PIs belonging to the DESIRED class of this feedback image.
         # A PI(Delta) and PI(not Delta) must never be mixed.
         sources = []
-        for row in table(run,'revisions.csv'):
+        for row in table(run,'revisions.csv', model_id):
             if row['model_id']==model_id and int(row['desired_label'])==desired:
                 sources.append(parse_term(row['source_reason']))
         grid=int(data['metadata']['feature_spec']['grid_size'])
@@ -414,7 +480,7 @@ def atlas(run: str, model_id: str, mistake_index: int = Query(ge=0)):
             definitions = feature_definitions(data)
             classes = []
             for label in (0, 1):
-                terms = [parse_term(row['source_reason']) for row in table(run, 'revisions.csv')
+                terms = [parse_term(row['source_reason']) for row in table(run, 'revisions.csv', model_id)
                          if row['model_id'] == model_id and int(row['desired_label']) == label]
                 evidence = concept_evidence(definitions, X, y, grid, terms, label)
                 evidence.update(label=label, name=label_name(data, label),
@@ -432,3 +498,7 @@ def atlas(run: str, model_id: str, mistake_index: int = Query(ge=0)):
         raise HTTPException(422,str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(503,str(exc)) from exc
+
+# ARS workbench has its own API; existing revision and concept routes are unchanged.
+from .ars import router as ars_router
+app.include_router(ars_router)

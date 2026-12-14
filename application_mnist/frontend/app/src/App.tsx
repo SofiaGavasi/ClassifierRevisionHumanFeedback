@@ -35,6 +35,7 @@ export default function App() {
   const [models, setModels] = useState<Model[]>([]);
   const [modelId, setModelId] = useState('');
   const [mistakes, setMistakes] = useState<Mistake[]>([]);
+  const [feedbackMessage, setFeedbackMessage] = useState('');
   const [mistakeId, setMistakeId] = useState<number | null>(null);
   const [example, setExample] = useState<Example | null>(null);
   const [marked, setMarked] = useState<number[]>([]);
@@ -56,7 +57,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setModels([]); setModelId(''); setMistakes([]); setMistakeId(null);
+    setModels([]); setModelId(''); setMistakes([]); setFeedbackMessage(''); setMistakeId(null);
     setExample(null); setAtlas(null); setMarked([]); setSketchPixels(null); setSelectedId(null); setFamily(null); setSampleSeed(0);
     if (!run) return;
     let active = true;
@@ -71,13 +72,13 @@ export default function App() {
   }, [run]);
 
   useEffect(() => {
-    setMistakes([]); setMistakeId(null); setExample(null); setAtlas(null); setSelectedId(null); setMarked([]); setSketchPixels(null); setFamily(null);
+    setMistakes([]); setFeedbackMessage(''); setMistakeId(null); setExample(null); setAtlas(null); setSelectedId(null); setMarked([]); setSketchPixels(null); setFamily(null);
     if (!run || !modelId) return;
     let active = true;
-    setError(''); setLoading('Loading feedback examples…');
+    setError(''); setLoading(runs?.preparedRuns?.includes(run) ? 'Generating revision candidates for the saved ARS model…' : 'Loading feedback examples…');
     api.mistakes(run, modelId).then(result => {
       if (!active) return;
-      setMistakes(result.mistakes);
+      setMistakes(result.mistakes); setFeedbackMessage(result.message ?? '');
       // A useful default when several alternatives have been discovered.
       const most = [...result.mistakes].sort((a, b) => b.candidateCount - a.candidateCount)[0];
       setMistakeId(most?.index ?? null);
@@ -169,17 +170,17 @@ export default function App() {
 
   return <main className="app">
     <header className="workbench-header">
-      <a href="/concepts">Concepts ↗</a>
+      <nav className="row"><a href="/concepts">Concepts ↗</a><a href="/ars">ARS ↗</a></nav>
     </header>
 
     <section className="panel">
       <h2>Model and feedback example</h2>
       <div className="selectors">
         <label> <select value={run} onChange={e => setRun(e.target.value)}>
-          {runs?.runs.map(item => <option key={item} value={item}>{item.startsWith("notebook--") ? `Notebook · ${item.slice(10)}` : item}</option>)}
+          {runs?.runs.map(item => <option key={item} value={item}>{item.startsWith("notebook--") ? `Notebook · ${item.slice(10)}` : runs?.preparedRuns?.includes(item) ? `ARS · ${item}` : item}</option>)}
         </select></label>
         <label> <select value={modelId} onChange={e => setModelId(e.target.value)} disabled={!models.length}>
-          {models.map(m => <option key={m.id} value={m.id}>{m.scenario ? `[${m.scenario}] ` : ''}{m.task} · {m.representation ?? "pixels"} · {m.grid}×{m.grid} · {m.tree} · {m.feedbackCount} feedback images</option>)}
+          {models.map(m => <option key={m.id} value={m.id}>{m.scenario ? `[${m.scenario}] ` : ''}{m.task} · {m.representation ?? "pixels"} · {m.grid}×{m.grid} · {m.tree} · {m.feedbackCount} {m.prepared ? "sampled feedback mistakes" : "feedback images"}</option>)}
         </select></label>
         <label> <select value={mistakeId ?? ''} disabled={!mistakes.length} onChange={e => setMistakeId(Number(e.target.value))}>
           {mistakes.map(m => <option key={m.index} value={m.index}>#{m.index} · {m.candidateCount} revisions {m.complete ? '' : '· incomplete search'}</option>)}
@@ -187,15 +188,14 @@ export default function App() {
       </div>
       {runs && !runs.runs.length && <p className="err">No saved model or experiment found in {runs.location}.</p>}
       {loading && <p className="muted loading">{loading}</p>}
+      {feedbackMessage && !loading && <p className="muted">{feedbackMessage}</p>}
       {error && <p className="err" role="alert">{error}</p>}
-      {!loading && !error && modelId && !mistakes.length && <p className="muted">No feedback examples with revision candidates.</p>}
+      {!loading && !error && modelId && !mistakes.length && !feedbackMessage && <p className="muted">No feedback examples with revision candidates.</p>}
     </section>
 
     {example && <>
       {example.scenarioDetails && <section className="panel">
-        <h2>Controlled rule-failure experiment</h2>
-        <p>{example.scenarioDetails.description}</p>
-        <p className="muted">{example.scenarioDetails.warning}</p>
+        
         {example.scenarioDetails.train_digits && <p className="muted">Training digits: {example.scenarioDetails.train_digits.join(', ')} · Unseen: {example.scenarioDetails.unseen_digits?.join(', ')}</p>}
       </section>}
       {atlas && "featureRows" in atlas && <ConceptAtlasPanel key={`${run}/${modelId}`} atlas={atlas}/>}

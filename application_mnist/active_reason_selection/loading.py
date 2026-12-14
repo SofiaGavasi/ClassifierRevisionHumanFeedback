@@ -14,15 +14,16 @@ import numpy as np
 import pandas as pd
 
 from .selection import parse_term, satisfies
+from application_mnist.experiments import run_groups
 
 
 def list_saved_runs(repo_root):
     out = Path(repo_root) / 'application_mnist' / 'experiments' / 'revision_generalization' / 'outputs'
     if not out.exists():
         return []
-    return sorted([p for p in out.iterdir() if p.is_dir() and
-                   (p / 'models.csv').is_file() and (p / 'mistakes.csv').is_file() and
-                   (p / 'revisions.csv').is_file() and (p / 'settings.json').is_file()])
+    return sorted(p for p in out.iterdir() if p.is_dir() and
+                  (all((p/f).is_file() for f in run_groups.FILES) or
+                   (run_groups.is_group(p) and run_groups.members(p))))
 
 
 def _read_tables(run_dir):
@@ -62,17 +63,24 @@ def _load_original_tree(run_dir, settings, model_row, repo_root):
         return load_prepared(saved_data), joblib.load(saved_model), 'saved dataset + fitted tree'
     if settings.get('scenario_storage') == 'v1':
         raise FileNotFoundError(f'Scenario run requires saved assets, missing {saved_data} or {saved_model}')
-    from application_mnist.data.mnist_io import load_mnist
-    raw = load_mnist()  # existing local cache; downloads if absent
-    task = _match_task(settings, str(model_row['task']))
-    data = prepare_dataset(raw, task=task,
-                           features=FeatureSpec(grid_size=int(model_row['grid']),
-                                                threshold=float(model_row['threshold'])),
-                           train_limit=settings.get('train_limit', 2000),
-                           test_limit=settings.get('test_limit', 400),
-                           val_fraction=settings.get('val_fraction', 0.2),
-                           seed=int(settings['seed']),
-                           balance=bool(settings.get('balance', False)))
+    representation = settings.get('representation','pixels')
+    if representation != 'pixels':
+        key = f"{model_row['task']}_g{int(model_row['grid'])}_t{float(model_row['threshold']):g}"
+        prepared = Path(run_dir)/'prepared'/f'{key}_{representation}.npz'
+        if not prepared.is_file():
+            raise FileNotFoundError(f'Concept-based legacy run requires its exact prepared dataset: {prepared}')
+        data = load_prepared(prepared)
+        if data['metadata'].get('representation',{}).get('mode') != representation:
+            raise ValueError('Saved feature representation mismatch')
+    else:
+        from application_mnist.data.mnist_io import load_mnist
+        raw = load_mnist()
+        task = _match_task(settings, str(model_row['task']))
+        data = prepare_dataset(raw, task=task,
+                               features=FeatureSpec(grid_size=int(model_row['grid']), threshold=float(model_row['threshold'])),
+                               train_limit=settings.get('train_limit', 2000), test_limit=settings.get('test_limit', 400),
+                               val_fraction=settings.get('val_fraction', 0.2), seed=int(settings['seed']),
+                               balance=bool(settings.get('balance', False)))
     # The standard runner includes a zero-based tree index inside model_id.
     match = re.search(r'_(\d+)_s\d+$', model_id)
     tree_index = int(match.group(1)) if match else None
@@ -92,7 +100,7 @@ def _load_original_tree(run_dir, settings, model_row, repo_root):
         ccp_alpha=float(config.get('ccp_alpha', 0.0)),
         criterion=config.get('criterion', 'gini'), seed=model_seed,
     ))
-    return data, model, 'reconstructed deterministic tree from settings.json'
+    return data, model, 'reconstructed tree from settings.json (identity not guaranteed)'
 
 
 def _same_metric(expected, observed, name, model_id):
@@ -103,7 +111,7 @@ def _same_metric(expected, observed, name, model_id):
 
 
 def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
-                          pool_split='val', max_candidates=30, require_complete=False,
+                          pool_split='val', max_candidates=None, require_complete=False, cap_strategy='random', cap_seed=12,
                           repo_root=None):
     """Prepare a session without exposing ANY pool/test labels to the algorithm.
 
@@ -117,6 +125,24 @@ def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
     """
     if pool_split not in ('train','val'):
         raise ValueError('The query pool must be train or val, never test')
+    if run_groups.is_group(run_dir):
+        if model_id is None:
+            # Select by available candidate count and completeness, never gain/harm.
+            choices=[]
+            for r in run_groups.group_rows(run_dir,'mistakes.csv'):
+                if r.get('status')!='ok' or int(r.get('distinct_revisions') or 0)<=0: continue
+                if mistake_index is not None and int(r['mistake_index'])!=int(mistake_index): continue
+                complete=str(r.get('enumeration_complete')).lower() in ('true','1','yes')
+                if require_complete and not complete: continue
+                choices.append((-int(r['distinct_revisions']),not complete,r['model_id'],int(r['mistake_index'])))
+            if not choices: raise ValueError('No matching successful feedback case in group')
+            _,_,model_id,mistake_index=min(choices)
+        folder, original=run_groups.resolve_model(run_dir,model_id)
+        result=load_saved_experiment(folder,original,mistake_index,pool_split=pool_split,
+            max_candidates=max_candidates,require_complete=require_complete,cap_strategy=cap_strategy,
+            cap_seed=cap_seed,repo_root=repo_root)
+        result.update(group_dir=Path(run_dir),group_model_id=model_id)
+        return result
     models, mistakes, revisions, settings = _read_tables(run_dir)
     if len(revisions) == 0:
         raise ValueError('No saved candidate revisions in this experiment')
@@ -130,8 +156,9 @@ def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
             ['model_id','mistake_index']).size().rename('candidate_count').reset_index()
         mistakes = mistakes.merge(counts, on=['model_id','mistake_index'], how='left')
         mistakes['candidate_count'] = mistakes['candidate_count'].fillna(0)
-        mistakes = mistakes.sort_values(['candidate_count','model_id','mistake_index'],
-                                        ascending=[False, True, True], kind='stable')
+        mistakes['_complete'] = mistakes.enumeration_complete.map(lambda s: str(s).lower() in ('true','1','yes'))
+        mistakes = mistakes.sort_values(['candidate_count','_complete','model_id','mistake_index'],
+                                        ascending=[False, False, True, True], kind='stable')
     if mistake_index is not None:
         mistakes = mistakes[mistakes.mistake_index == int(mistake_index)]
     if require_complete:
@@ -172,9 +199,10 @@ def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
                          (revisions.mistake_index == feedback_index)]
     # Only use terms and identifier columns. Outcomes are intentionally ignored.
     selected = selected.drop_duplicates('candidate_index').sort_values('candidate_index')
-    if not max_candidates or max_candidates < 1:
-        raise ValueError('max_candidates must be a positive integer')
-    selected = selected.head(int(max_candidates))
+    saved_count = len(selected)
+    if max_candidates is not None and max_candidates < 1: raise ValueError('max_candidates must be positive or None')
+    from .candidates import class_paths, validate_candidate
+    paths, opposite = class_paths(model, data['feature_names'], feedback_y)
     candidates = []
     for _, item in selected.iterrows():
         rho = parse_term(item['weakened_reason'])
@@ -185,6 +213,8 @@ def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
                            'removed_literals': parse_term(item['removed_literals'])})
     if not candidates:
         raise ValueError('Selected feedback mistake has no saved candidate terms')
+    for candidate in candidates:
+        validate_candidate(candidate,feedback_X,paths,opposite)
 
     # Pool = unlabeled images. Remove original feedback instance, if present.
     all_indices = np.arange(len(data[f'{pool_split}_features']))
@@ -192,6 +222,8 @@ def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
         all_indices = all_indices[all_indices != feedback_index]
     pool_X = data[f'{pool_split}_features'][all_indices]
     pool_preds = model.predict(pool_X).astype(np.uint8)
+    from .benchmark import cap_candidates
+    candidates = cap_candidates(candidates,pool_X,pool_preds,feedback_y,max_candidates,cap_strategy,cap_seed)
     known_complete = str(row.get('enumeration_complete')).lower() in ('true','1','yes')
     return {'run_dir': Path(run_dir), 'model_id': model_id, 'model_origin': origin,
             'model': model, 'data': data, 'model_row': model_row,
@@ -201,6 +233,8 @@ def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
             'candidate_count_saved': len(revisions[(revisions.model_id == model_id) &
                                                     (revisions.mistake_index == feedback_index)].candidate_index.unique()),
             'candidates': candidates, 'enumeration_complete': known_complete,
+            'family_complete': known_complete and len(candidates)==saved_count,
+            'candidate_truncated': len(candidates)<saved_count,
             'pool_split': pool_split, 'pool_indices': all_indices,
             'pool_X': pool_X, 'pool_images': data[f'{pool_split}_images'][all_indices],
             # Kept OUTSIDE ActiveReasonSelection. Use only as a simulated human oracle.
@@ -208,3 +242,42 @@ def load_saved_experiment(run_dir, model_id=None, mistake_index=None, *,
             'pool_predictions': pool_preds,
             'test_X': data['test_features'], 'test_y': data['test_labels'],
             'test_predictions': model.predict(data['test_features']).astype(np.uint8)}
+
+
+def load_prepared_session(suite_dir, model_id=None, mistake_index=None, *,
+                          search=None, max_candidates=None, cap_strategy='random',cap_seed=12,
+                          require_complete=False,feedback_seed=42):
+    """On-demand single-session bridge for phase-1 suites and the demo notebook.
+
+    Feedback is selected only from the saved feedback reservoir; the disjoint
+    query pool is unchanged. No candidate outcomes are used. Exact model assets
+    are checked before generating reasons. Test labels are returned separately
+    for the notebook's retrospective evaluation, never passed to ARS.
+    """
+    from application_mnist.experiments.ars_suite import load_asset
+    from .candidates import CandidateGenerator
+    from .benchmark import cap_candidates
+    suite=Path(suite_dir)
+    models=pd.read_csv(suite/'models.csv'); models=models[models.status=='ok']
+    if model_id is not None: models=models[models.model_id==model_id]
+    for row in models.itertuples():
+        data, model, meta=load_asset(suite,row.model_id)
+        X=data['val_features']; pred=model.predict(X); reservoir=data['ars_feedback_indices']
+        mistakes=reservoir[pred[reservoir]!=data['val_labels'][reservoir]]
+        if mistake_index is not None: mistakes=mistakes[mistakes==int(mistake_index)]
+        if not len(mistakes): continue
+        i=int(np.random.default_rng(feedback_seed).choice(mistakes)); y=int(data['val_labels'][i]); x=X[i]
+        generator=CandidateGenerator(model,data['feature_names'],**(search or {}))
+        candidates,info=generator.generate(x,y)
+        if not candidates or (require_complete and not info['enumeration_complete']):
+            raise ValueError(f'No eligible candidate family for {row.model_id}/{i}: {info}')
+        query=data['ars_query_indices']; count=len(candidates)
+        candidates=cap_candidates(candidates,X[query],pred[query],y,max_candidates,cap_strategy,cap_seed)
+        return dict(run_dir=suite,model_id=row.model_id,model_origin='verified exact suite assets',model=model,data=data,model_row=meta,
+                    mistake_row=info,feedback_split='val',feedback_index=i,feedback_image=data['val_images'][i],feedback_X=x,
+                    feedback_y=y,feedback_prediction=int(pred[i]),candidate_count_saved=count,candidates=candidates,
+                    enumeration_complete=info['enumeration_complete'],family_complete=info['enumeration_complete'] and len(candidates)==count,
+                    candidate_truncated=len(candidates)<count,pool_split='val',pool_indices=query,pool_X=X[query],pool_images=data['val_images'][query],
+                    oracle_labels=data['val_labels'][query],pool_predictions=pred[query],test_X=data['test_features'],test_y=data['test_labels'],
+                    test_predictions=model.predict(data['test_features']))
+    raise ValueError('No matching model/feedback mistake in the prepared suite')

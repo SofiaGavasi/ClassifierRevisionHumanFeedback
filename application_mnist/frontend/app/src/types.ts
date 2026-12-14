@@ -4,8 +4,8 @@ export type ConceptEvidenceRow = FeatureDefinition & {targetSupport:number; othe
 export type ConceptEvidenceClass = {label:number; name:string; reasons:Literal[][]; featureRows:ConceptEvidenceRow[]; maps:Record<'all'|'active'|'inactive',number[]>; empiricalInk:number[]; discoveredUniqueSourceReasons:number};
 export type ConceptAtlas = { representation:string; grid:number; targetLabel:number; classes:ConceptEvidenceClass[]; featureRows:ConceptEvidenceRow[]; discoveredUniqueSourceReasons:number; caveat:string };
 export type Candidate = { index: number; source_count: number; source: Literal[]; kept: Literal[]; removed: Literal[] };
-export type RunList = { runs: string[]; location: string };
-export type Model = { id: string; task: string; grid: number; tree: string; valAccuracy: number; feedbackCount: number; representation?: string; scenario?: string | null; description?: string };
+export type RunList = { runs: string[]; location: string; preparedRuns?: string[] };
+export type Model = { id: string; task: string; grid: number; tree: string; valAccuracy: number; feedbackCount: number; representation?: string; scenario?: string | null; description?: string; prepared?: boolean };
 export type Mistake = { index: number; candidateCount: number; complete: boolean; distance: number; actual: number; predicted: number };
 export type Example = {
   modelId: string; index: number; split: string; grid: number; threshold: number;
