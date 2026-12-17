@@ -1,0 +1,18 @@
+.revision-training { --ars-line:var(--border); --ars-radius:10px; }
+.revision-training .rev-train-tabs { margin:0 0 16px; flex-wrap:wrap; }
+.revision-training fieldset { border:0; padding:0; margin:0; min-width:0; }
+.revision-training .ars-panel { padding:0; border:0; margin:0; }
+.revision-training .rev-train-details { display:flex; flex-wrap:wrap; gap:8px 16px; margin:8px 0 14px; color:var(--muted); font-size:12px; }
+.revision-training .rev-train-details small { width:100%; overflow-wrap:anywhere; }
+.revision-training .ars-field { margin-bottom:6px; }
+.revision-training .ars-field select { max-width:100%; }
+
+.rev-draft-bar { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+.rev-draft-bar p { margin:4px 0 0; }
+.rev-model-info { margin:12px 0; }
+.rev-model-metrics { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:8px; }
+.rev-model-metrics > div { border:1px solid var(--border); border-radius:8px; padding:10px 12px; display:flex; flex-direction:column; gap:5px; }
+.rev-model-metrics small { color:var(--muted); }
+.rev-model-metrics strong { font-size:1.2rem; font-variant-numeric:tabular-nums; }
+.rev-model-info details { margin-top:10px; font-size:13px; }
+.rev-model-info details p { margin:6px 0; }

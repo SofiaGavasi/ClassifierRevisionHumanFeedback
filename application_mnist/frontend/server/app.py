@@ -34,6 +34,9 @@ app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:5174', 'http
 
 
 def run_dir(run):
+    if run.startswith('draft--'):
+        from .revision_training import draft_path
+        return draft_path(run)
     if run.startswith(notebook_models.PREFIX):
         try:
             folder = notebook_models.cache_path(ROOT, OUTPUTS, run)
@@ -285,6 +288,8 @@ def runs():
     prepared = []
     if OUTPUTS.is_dir():
         for directory in sorted(OUTPUTS.iterdir()):
+            if directory.name.startswith('.'):
+                continue
             if directory.is_dir() and not directory.is_symlink() and ars_revision_models.is_prepared(directory):
                 if ars_revision_models.model_rows(directory):
                     found.append(directory.name)
@@ -339,6 +344,44 @@ def models(run: str):
                         'scenario': (r['member_run'].rsplit('_', 1)[0] if r.get('member_run') else settings(run, r['model_id']).get('scenario')),
                         'description': settings(run, r['model_id']).get('scenario_details',{}).get('description','')}
                        for r in rows if r['status'] == 'ok' and (counts.get(r['model_id'], 0) or run.startswith(notebook_models.PREFIX))]}
+
+
+@app.get('/api/model-info')
+def model_info(run: str, model_id: str):
+    """Full validation metrics and actual fitted-tree diagnostics, not PI counts."""
+    try:
+        model_row(run, model_id)
+        data, tree = prepared_data(run, model_id), fitted_tree(run, model_id)
+        X, y = np.asarray(data['train_features']), np.asarray(data['train_labels'])
+        labels = np.asarray(data['val_labels'])
+        errors = tree.predict(data['val_features']) != labels
+        used = tree.tree_.feature[tree.tree_.feature >= 0]
+        varying = np.any(X != X[0], axis=0)
+        result = dict(validationAccuracy=float(1-errors.mean()), validationSize=len(labels),
+                      validationMistakes=int(errors.sum()), actualDepth=int(tree.get_depth()),
+                      requestedDepth=tree.max_depth, leaves=int(tree.get_n_leaves()),
+                      features=X.shape[1], varyingFeatures=int(varying.sum()),
+                      usedFeatures=int(len(np.unique(used))), trainSize=len(y),
+                      trainAccuracy=float(np.mean(tree.predict(X)==y)),
+                      minLeaf=tree.min_samples_leaf, pruningAlpha=tree.ccp_alpha,
+                      trainPositiveFraction=float(np.mean(y)),
+                      validationPositiveFraction=float(np.mean(labels)))
+        # Estimate the best possible *training* accuracy for this fixed feature
+        # representation: identical signatures cannot receive different outputs.
+        if representation(data) == 'concepts':
+            _, inverse = np.unique(np.packbits(X, axis=1), axis=0, return_inverse=True)
+            inverse = inverse.ravel()
+            positives = np.bincount(inverse, weights=y)
+            totals = np.bincount(inverse)
+            result.update(distinctTrainSignatures=len(totals),
+                          trainRepresentationCeiling=float(np.maximum(positives, totals-positives).sum()/len(y)))
+        if ars_revision_models.is_prepared(run_dir(run)):
+            reservoir = np.asarray(data['ars_feedback_indices'], dtype=int)
+            result.update(feedbackSize=len(reservoir), feedbackMistakes=int(errors[reservoir].sum()),
+                          feedbackLimit=ars_revision_models.LIMIT)
+        return result
+    except (ValueError, OSError, KeyError, RuntimeError) as exc:
+        raise HTTPException(422, f'Model information: {exc}') from exc
 
 
 @app.get('/api/mistakes')
@@ -502,3 +545,7 @@ def atlas(run: str, model_id: str, mistake_index: int = Query(ge=0)):
 # ARS workbench has its own API; existing revision and concept routes are unchanged.
 from .ars import router as ars_router
 app.include_router(ars_router)
+
+# Train a new Revision model using a previously saved concept dictionary.
+from .revision_training import router as revision_training_router
+app.include_router(revision_training_router)

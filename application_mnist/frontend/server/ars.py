@@ -389,6 +389,10 @@ train_lock=RLock()
 
 @router.post('/train')
 def train(req:Train):
+    return train_into(req, backend().OUTPUTS)
+
+def train_into(req:Train, output):
+    """Train into an explicitly chosen private or persistent output root."""
     try:
         task=BinaryTask(kind=req.task,positive_digit=req.positive_digit if req.task!='parity' else None,negative_digit=req.negative_digit if req.task=='pair' else None,positive_parity=req.positive_parity,digits=tuple(req.digits) if req.digits is not None else None)
         condition=next((c for c in default_conditions() if c['name']==req.condition),None)
@@ -401,7 +405,7 @@ def train(req:Train):
         if 'grid_size' in req.concept_overrides: raise ValueError('Concept grid must match model grid')
         cfg=req.model_dump(); concept={**{k:cfg[k] for k in ('max_patterns','min_literals','max_literals','max_candidates','beam_width','min_support')},**req.concept_overrides}; name='ars_frontend_'+stable_id(cfg)
         with train_lock:
-            out=backend().OUTPUTS/name
+            out=output/name
             table=prepare_suite(backend().raw_mnist(),out,tasks=[task],grids=[req.grid],scenarios=[condition],representations=[req.representation],trees=[dict(name='custom',max_depth=req.max_depth,min_samples_leaf=req.min_samples_leaf,ccp_alpha=req.ccp_alpha,criterion=req.criterion,seed=req.seed)],seeds=[req.seed],threshold=req.threshold,train_limit=req.train_limit,test_limit=req.test_limit,val_fraction=req.val_fraction,feedback_fraction=req.feedback_fraction,concept_settings=concept)
             ok=table[table.status=='ok']
             if ok.empty: raise ValueError('; '.join(table.message.astype(str)))

@@ -88,6 +88,44 @@ def default_conditions():
             dict(name='shortcut_bar',kind='shortcut',marker_shape='horizontal_pair',train_correlation=.97,evaluation_correlation=.05)] + [as_suite_condition(c) for c in logical_conditions()] + domain_shift_conditions()
 
 
+def save_tree_asset(data, asset, row, options):
+    """Fit and persist one model in the common prepared-suite format.
+
+    Callers prepare the feature representation and validation partition first.
+    Existing assets are verified and reused, never silently overwritten.
+    """
+    asset=Path(asset); asset.mkdir(parents=True,exist_ok=True)
+    row=dict(row)
+    meta=asset/'manifest.json'
+    if meta.exists():
+        saved=json.loads(meta.read_text()); verify_asset(asset,saved); row=saved['row']
+    else:
+        model=fit_tree(data,TreeSettings(**options))
+        save_prepared(data,asset/'data.npz'); joblib.dump(model,asset/'tree.joblib')
+        for split in ('train','val','test'):
+            np.save(asset/f'{split}_predictions.npy',model.predict(data[f'{split}_features']).astype(np.uint8),allow_pickle=False)
+        marker=data['metadata'].get('scenario_details',{}).get('marker_feature_indices',[])
+        touched=features_touching_pixels(data,marker)
+        direct=shortcut_feature_indices(data)
+        row.update(status='ok',message='',actual_depth=model.get_depth(),leaves=model.get_n_leaves(),n_features=len(data['feature_names']),
+                   train_accuracy=float(np.mean(model.predict(data['train_features'])==data['train_labels'])),
+                   cue_feature_importance=float(model.feature_importances_[touched].sum()) if touched else None,
+                   direct_cue_importance=float(model.feature_importances_[direct].sum()) if direct else None,
+                   direct_cue_features=len(direct),
+                   shortcut_rule=data['metadata'].get('scenario_details',{}).get('shortcut_rule'),
+                   root_uses_direct_cue=bool(int(model.tree_.feature[0]) in direct),
+                   train_cue_flip_rate=float(np.mean(model.predict(data['train_features']) != model.predict(flip_shortcut_rule(data,'train')))) if marker else None,
+                   realized_train_correlation=float(np.mean(data['train_marker']==data['train_labels'])) if marker else None,
+                   feedback_size=len(data['ars_feedback_indices']),pool_size=len(data['ars_query_indices']),
+                   **{f'{s}_size':len(data[f'{s}_labels']) for s in ('train','val','test')},
+                   **{f'{s}_positive_fraction':float(data[f'{s}_labels'].mean()) for s in ('train','val','test')},
+                   **{f'{s}_unseen_fraction':float(np.mean(~np.isin(data[f'{s}_digit_labels'],data['metadata'].get('scenario_details',{}).get('train_digits',data['train_digit_labels'])))) for s in ('val','test')},
+                   **{f'{s}_observed_unseen_fraction':float(np.mean(~np.isin(data[f'{s}_digit_labels'],data['train_digit_labels']))) for s in ('val','test')})
+        files=['data.npz','tree.joblib']+[f'{s}_predictions.npy' for s in ('train','val','test')]
+        write_json(meta,dict(row=row,tree_settings=options,hashes={f:file_hash(asset/f) for f in files}))
+    return row
+
+
 def prepare_suite(raw, out, *, tasks, grids, scenarios, representations, trees, seeds,
                   threshold=.2,train_limit=4000,test_limit=1000,val_fraction=.3,
                   concept_settings=None, feedback_fraction=.25):
@@ -136,33 +174,7 @@ def prepare_suite(raw, out, *, tasks, grids, scenarios, representations, trees, 
                 asset=out/'assets'/mid; asset.mkdir(parents=True,exist_ok=True)
                 row=dict(**base,model_id=mid,representation=rep,tree=name,tree_seed=options['seed'],requested_depth=options.get('max_depth'),min_leaf=options.get('min_samples_leaf',5))
                 try:
-                    meta=asset/'manifest.json'
-                    if meta.exists():
-                        saved=json.loads(meta.read_text()); verify_asset(asset,saved); row=saved['row']
-                    else:
-                        model=fit_tree(data,TreeSettings(**options))
-                        save_prepared(data,asset/'data.npz'); joblib.dump(model,asset/'tree.joblib')
-                        for split in ('train','val','test'):
-                            np.save(asset/f'{split}_predictions.npy',model.predict(data[f'{split}_features']).astype(np.uint8),allow_pickle=False)
-                        marker=data['metadata'].get('scenario_details',{}).get('marker_feature_indices',[])
-                        touched=features_touching_pixels(data,marker)
-                        direct=shortcut_feature_indices(data)
-                        row.update(status='ok',message='',actual_depth=model.get_depth(),leaves=model.get_n_leaves(),n_features=len(data['feature_names']),
-                                   train_accuracy=float(np.mean(model.predict(data['train_features'])==data['train_labels'])),
-                                   cue_feature_importance=float(model.feature_importances_[touched].sum()) if touched else None,
-                                   direct_cue_importance=float(model.feature_importances_[direct].sum()) if direct else None,
-                                   direct_cue_features=len(direct),
-                                   shortcut_rule=data['metadata'].get('scenario_details',{}).get('shortcut_rule'),
-                                   root_uses_direct_cue=bool(int(model.tree_.feature[0]) in direct),
-                                   train_cue_flip_rate=float(np.mean(model.predict(data['train_features']) != model.predict(flip_shortcut_rule(data,'train')))) if marker else None,
-                                   realized_train_correlation=float(np.mean(data['train_marker']==data['train_labels'])) if marker else None,
-                                   feedback_size=len(data['ars_feedback_indices']),pool_size=len(data['ars_query_indices']),
-                                   **{f'{s}_size':len(data[f'{s}_labels']) for s in ('train','val','test')},
-                                   **{f'{s}_positive_fraction':float(data[f'{s}_labels'].mean()) for s in ('train','val','test')},
-                                   **{f'{s}_unseen_fraction':float(np.mean(~np.isin(data[f'{s}_digit_labels'],data['metadata'].get('scenario_details',{}).get('train_digits',data['train_digit_labels'])))) for s in ('val','test')},
-                                   **{f'{s}_observed_unseen_fraction':float(np.mean(~np.isin(data[f'{s}_digit_labels'],data['train_digit_labels']))) for s in ('val','test')})
-                        files=['data.npz','tree.joblib']+[f'{s}_predictions.npy' for s in ('train','val','test')]
-                        write_json(meta,dict(row=row,tree_settings=options,hashes={f:file_hash(asset/f) for f in files}))
+                    row=save_tree_asset(data,asset,row,options)
                 except Exception as e: row.update(status='model_error',message=repr(e))
                 rows.append(row)
         pd.DataFrame(rows).to_csv(out/'models.csv',index=False)

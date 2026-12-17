@@ -55,16 +55,17 @@ export function ConceptAtlasPanel({atlas}: {atlas: ConceptAtlas}) {
   const pageSize = 12;
   const reset = (cell:number|null)=>{setFocused(cell);setPage(0);setSelected(0);};
   return <section className="panel"><h2>Feature evidence · PI explorer</h2>
+    
   
     <label>Class <select value={group.label} onChange={e=>{setLabel(Number(e.target.value));reset(null);}}>
-      {atlas.classes.map(c=><option key={c.label} value={c.label}>{c.name} (class {c.label}) · {c.discoveredUniqueSourceReasons} saved PIs</option>)}
+      {atlas.classes.map(c=><option key={c.label} value={c.label}>{c.name} (class {c.label}) · {c.discoveredUniqueSourceReasons} discovered source PIs</option>)}
     </select></label>
     <div className="atlas-overviews">
       {([{name:'Training ink frequency',values:group.empiricalInk},{name:'All PI template footprints',values:group.maps.all},{name:'Active / ink literals',values:group.maps.active},{name:'Inactive / blank literals',values:group.maps.inactive}]).map(m=><div key={m.name} className="atlas-overview"><strong>{m.name}</strong><EvidenceMap grid={atlas.grid} values={m.values} focused={focused} onCell={reset}/></div>)}
     </div>
     <div className="atlas-scale">0% <span className="atlas-ramp"/>100%</div>
      {focused!==null && <p>Cell ({Math.floor(focused/atlas.grid)}, {focused%atlas.grid}) · {reasons.length} matching PIs <button onClick={()=>reset(null)}>Clear filter</button></p>}
-    <h3>Prime implicants for {className} ({reasons.length})</h3>
+    <h3>Discovered source PIs for {className} ({reasons.length})</h3>
     <p className="muted">Blue: required active / ink; orange: required inactive / blank; purple: both kinds of condition overlap.</p>
     {!reasons.length && <p className="muted">No saved PIs for {className} match this selection.</p>}
     {!!reasons.length && <><div className="pi-gallery">

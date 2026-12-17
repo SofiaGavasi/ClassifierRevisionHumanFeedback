@@ -25,3 +25,8 @@ export type Atlas = { grid:number; targetLabel:number; targetImageCount:number; 
   completeForSelectedFeedback:boolean; empiricalTargetInk:number[]; empiricalOtherInk:number[]; cleanTargetInk:number[]|null;
   sourcePIRequiresInk:number[]; sourcePIRequiresBlank:number[]; sourcePITension:number[];
   clusters:AtlasCluster[]; candidateEvidence:{candidateIndex:number; meanSourceUnusualness:number; blockingCells:{index:number;row:number;col:number;sourceRequiresInk:boolean;sourceRequirementFrequency:number;feedbackValueFrequency:number;unusualRequirement:number}[]}[]; caveat:string };
+
+export type ModelInfo = {validationAccuracy:number; validationSize:number; validationMistakes:number;
+  actualDepth:number; requestedDepth:number|null; leaves:number; features:number; varyingFeatures:number; usedFeatures:number;
+  trainSize:number; trainAccuracy:number; minLeaf:number; pruningAlpha:number; trainPositiveFraction:number; validationPositiveFraction:number;
+  distinctTrainSignatures?:number; trainRepresentationCeiling?:number; feedbackSize?:number; feedbackMistakes?:number; feedbackLimit?:number};

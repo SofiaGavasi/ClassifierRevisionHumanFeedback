@@ -1,5 +1,9 @@
 """Local concept workbench. All support statistics use the training split only."""
+from collections import OrderedDict
 from dataclasses import asdict
+from tempfile import TemporaryDirectory
+from threading import RLock
+import shutil
 from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
@@ -18,6 +22,12 @@ from application_mnist.concept_patterns.data import class_names
 router = APIRouter(prefix='/api/concepts')
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / 'outputs' / 'concept_patterns'
+
+# Local, bounded draft cache. Drafts are not visible in the saved catalog.
+# Retain the exact source data and mining artifacts so saving never mines again.
+PREVIEW_LIMIT = 4
+_PREVIEWS = OrderedDict()
+_PREVIEW_LOCK = RLock()
 
 
 def files_named(name):
@@ -224,22 +234,29 @@ def sample(body: dict):
         fail(exc)
 
 
+def dictionary_view(doc, data):
+    """Use exactly the same visualization payload for drafts and saved dictionaries."""
+    from application_mnist.concept_patterns.miner import pattern_mismatch_budget
+    settings = PatternSettings(**doc['settings'])
+    patterns = []
+    groups = doc.get('pattern_groups', [None] * len(doc['patterns']))
+    for i, p in enumerate(doc['patterns']):
+        tolerance = pattern_mismatch_budget(p, settings)
+        mask = matches(data['train_features'], p['literals'], tolerance) if data is not None else None
+        counts = count_by_class(mask, data['train_labels']) if mask is not None else None
+        patterns.append(dict(p, group=groups[i], tolerance=tolerance, stats=counts))
+    return {'grid': settings.grid_size, 'patterns': patterns,
+            'classes': averages(data) if data is not None else [],
+            'provenance': doc.get('provenance', {}), 'settings': doc['settings'],
+            'summary': doc.get('summary', {})}
+
+
 @router.post('/load')
 def load(body: dict):
     try:
         path = checked_path(body['path'], 'concepts.json')
         doc = json.loads(path.read_text(encoding='utf-8'))
-        data = matching_data(path, doc)
-        from application_mnist.concept_patterns.miner import pattern_mismatch_budget
-        settings = PatternSettings(**doc['settings'])
-        patterns = []
-        for i, p in enumerate(doc['patterns']):
-            group = doc.get('pattern_groups', [None] * len(doc['patterns']))[i]
-            mask = matches(data['train_features'], p['literals'], pattern_mismatch_budget(p, settings)) if data is not None else None
-            stats = count_by_class(mask, data['train_labels']) if mask is not None else None
-            patterns.append(dict(p, group=group, tolerance=pattern_mismatch_budget(p, settings), stats=stats))
-        return {'grid': settings.grid_size, 'patterns': patterns, 'classes': averages(data) if data is not None else [],
-                'provenance': doc.get('provenance', {}), 'settings': doc['settings']}
+        return dictionary_view(doc, matching_data(path, doc))
     except (ValueError, KeyError, OSError, RuntimeError) as exc:
         fail(exc)
 
@@ -255,18 +272,84 @@ def stats(body: dict):
         fail(exc)
 
 
+def discovery_inputs(body):
+    data = get_data(body['config'])
+    options = dict(body['settings'], grid_size=data['metadata']['feature_spec']['grid_size'])
+    target = body.get('target')
+    if target not in (None, 0, 1):
+        raise ValueError('Invalid target class')
+    return data, PatternSettings(**options), target
+
+
 @router.post('/generate')
 def generate(body: dict):
+    # Keep the original one-step API for backwards compatibility.
     try:
-        data = get_data(body['config'])
-        options = dict(body['settings'], grid_size=data['metadata']['feature_spec']['grid_size'])
-        target = body.get('target')
-        if target not in (None, 0, 1):
-            raise ValueError('Invalid target class')
-        path = discover(data, PatternSettings(**options), new_folder(body.get('name', 'automatic')), target=target)
+        data, settings, target = discovery_inputs(body)
+        path = discover(data, settings, new_folder(body.get('name', 'automatic')), target=target)
         return export(data, path)
     except (ValueError, KeyError, OSError, RuntimeError, TypeError) as exc:
         fail(exc)
+
+
+@router.post('/preview')
+def preview(body: dict):
+    try:
+        data, settings, target = discovery_inputs(body)
+        # Reuse the canonical exporter (including deduplication, explicit shortcut
+        # concepts, per-pattern tolerances and provenance), but never write into
+        # the saved catalog. Scratch files are removed before the response.
+        with TemporaryDirectory(prefix='concept_preview_') as scratch:
+            path = discover(data, settings, Path(scratch), target=target)
+            doc = json.loads(path.read_text(encoding='utf-8'))
+            view = dictionary_view(doc, data)
+            artifacts = {p.name: p.read_bytes() for p in path.parent.iterdir() if p.is_file()}
+        key = uuid4().hex
+        with _PREVIEW_LOCK:
+            _PREVIEWS[key] = (data, artifacts)
+            # Replace the previous draft only after the new discovery succeeds.
+            previous = body.get('previous_preview_id')
+            if isinstance(previous, str):
+                _PREVIEWS.pop(previous, None)
+            while len(_PREVIEWS) > PREVIEW_LIMIT:
+                _PREVIEWS.popitem(last=False)
+        return dict(view, preview_id=key)
+    except (ValueError, KeyError, OSError, RuntimeError, TypeError) as exc:
+        fail(exc)
+
+
+@router.post('/save-preview')
+def save_preview(body: dict):
+    try:
+        key = body['preview_id']
+        with _PREVIEW_LOCK:
+            if not isinstance(key, str) or key not in _PREVIEWS:
+                raise HTTPException(410, 'Preview expired or already saved. Generate patterns again.')
+            data, artifacts = _PREVIEWS[key]
+            # Use a compact name to avoid excessive Windows path lengths.
+            folder = new_folder(str(body.get('name', 'automatic'))[:40])
+            folder.mkdir(parents=True, exist_ok=False)
+            try:
+                for name, contents in artifacts.items():
+                    (folder / name).write_bytes(contents)
+                result = export(data, folder / 'concepts.json')
+            except Exception:
+                # A failed export must not leave a partially saved dictionary.
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
+            _PREVIEWS.pop(key)
+        return result
+    except (ValueError, KeyError, OSError, RuntimeError, TypeError) as exc:
+        fail(exc)
+
+
+@router.post('/discard-preview')
+def discard_preview(body: dict):
+    key = body.get('preview_id')
+    if isinstance(key, str):
+        with _PREVIEW_LOCK:
+            _PREVIEWS.pop(key, None)
+    return {'discarded': True}
 
 
 @router.post('/save')
